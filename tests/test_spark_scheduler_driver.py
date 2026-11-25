@@ -264,3 +264,22 @@ def test_stdout_wrapper_runtime_checks_without_private_log_redirection(
     report = json.loads(output.partition(" ")[2])
     assert report["passed"] is passed
     assert report["driver_ip"] == "10.112.1.23"
+
+
+def test_sharded_driver_accepts_confirmed_empty_day_without_manifest(
+    invocation, monkeypatch, capsys
+):
+    calls = support(
+        monkeypatch,
+        {
+            "output_backend": "s3",
+            "output_uri": "s3://output/tokenplan/dt=2026-09-15/",
+            "status": "skipped_empty",
+            "input_files": 0,
+            "trajectories": 0,
+        },
+    )
+    assert driver.main(invocation + ["--shard-workspace", "/share/work"]) == 0
+    assert calls == ["normalize"]
+    report = json.loads(capsys.readouterr().out.partition(" ")[2])
+    assert report["passed"] is True and report["status"] == "skipped_empty"

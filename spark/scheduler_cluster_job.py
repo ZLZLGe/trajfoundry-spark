@@ -80,7 +80,10 @@ def main(argv=None):
         if not args.input_credentials_file or not args.output_credentials_file:
             raise DriverJobError("explicit_credentials_paths_required")
         stage = "storage_preflight"
-        check_storage(args)
+        # Daily sharded publication verifies input, completed dates and ownership
+        # under a per-date lock; the legacy preflight requires an empty output.
+        if not args.shard_workspace:
+            check_storage(args)
         stage = "normalize"
         result = normalize.main(remaining)
         stage = "verify_manifest"
@@ -91,6 +94,30 @@ def main(argv=None):
             raise DriverJobError("invalid_job_result")
         if parse_s3_uri(result["output_uri"]).uri != output_uri:
             raise DriverJobError("output_identity_mismatch")
+        completion = {
+            "run_id": identity.tf_run_id,
+            "driver_pod": identity.tf_driver_pod,
+            "uid": os.geteuid(),
+            "output_uri": output_uri,
+            "input_files": result.get("input_files"),
+            "trajectories": result.get("trajectories"),
+            "passed": True,
+        }
+        if args.shard_workspace and result.get("status") == "skipped_empty":
+            if (
+                any(
+                    type(result.get(k)) is not int or result[k] != 0
+                    for k in ("input_files", "trajectories")
+                )
+                or "manifest_sha256" in result
+            ):
+                raise DriverJobError("invalid_empty_day")
+            completion["status"] = "skipped_empty"
+            print(
+                "TF_CLUSTER_COMPLETION " + json.dumps(completion, sort_keys=True),
+                flush=True,
+            )
+            return 0
         for field in (
             "input_files",
             "trajectories",
@@ -113,16 +140,7 @@ def main(argv=None):
             raise DriverJobError("invalid_manifest_hash")
         if verify_manifest(args, output_uri) != expected_hash:
             raise DriverJobError("manifest_hash_mismatch")
-        completion = {
-            "run_id": identity.tf_run_id,
-            "driver_pod": identity.tf_driver_pod,
-            "uid": os.geteuid(),
-            "output_uri": output_uri,
-            "manifest_sha256": expected_hash,
-            "input_files": result["input_files"],
-            "trajectories": result["trajectories"],
-            "passed": True,
-        }
+        completion["manifest_sha256"] = expected_hash
         print(
             "TF_CLUSTER_COMPLETION " + json.dumps(completion, sort_keys=True),
             flush=True,

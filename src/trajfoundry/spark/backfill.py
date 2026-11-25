@@ -201,7 +201,7 @@ def atomic_json(path, value):
 
 
 @contextmanager
-def shared_lock(path):
+def shared_lock(path, *, blocking=False):
     """All backfill invocations use the same private shared directory.
 
     No S3 conditional PUT is assumed: some compatible gateways ignore it.
@@ -209,7 +209,9 @@ def shared_lock(path):
     """
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(
+            descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
         yield
     finally:
         os.close(descriptor)

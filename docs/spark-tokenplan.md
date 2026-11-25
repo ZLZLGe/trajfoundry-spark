@@ -311,7 +311,18 @@ DolphinScheduler Worker 的 `/share` 视图可能不同于 Jupyter/Kubernetes，
 s3://<bucket>/<input-prefix>/dt=YYYY-MM-DD/<user>/<session-or-placeholder>/req_*.json
 ```
 
-Executor 分片读取前缀，过滤 `req_*.json`，逐对象调用现有 TokenPlan 适配器和 provider parser。解析记录在 Spark Shuffle 中按 `(scope_kind, scope_id)` 分区，随后在分区内排序并逐个 scope 构建轨迹。最终直接写入现有 flat v4 JSONL 输出；以下 S3 前缀也可替换为独占共享目录，轨迹、lineage 和 manifest 的布局相同：
+Executor 按前缀读取原始请求，构建带来源的候选轨迹。发布前使用正式 Prefix 的
+`messages_only` 五条规则，在同渠道、模型、harness 和用户身份内比较。真实 session 按
+会话比较，无 session 时按业务日期比较，可跨字节分片。脱敏占位符按字面匹配。每条
+移除记录与最终代表独立核验，来源并入代表的 `lineage.jsonl`。推理沿用代表原文。
+
+同一日期输出里，每个真实 session 的保留分支按原编号数值顺序从 0 连续编号。
+子代理继承根编号，无 session 的轨迹沿用带语义 ID 的 `_sub_0` 文件名。
+连续改号保留代表的 `trajectory_id`。无真实 session 时，构建阶段生成的
+`sessionless_chunk_id` 参与轨迹 ID 计算。从原始请求复现历史 ID 时需沿用历史分片参数。
+任务结果 `prefix_deduplication` 包含候选、保留、
+相等合并、前缀合并及独立核验数。显式续跑已有 S3 输出时，任务在更新血缘之前
+逐个核对实际轨迹文件名。发现遗留的旧分支会报错并保留原文件。v4 manifest 最后发布。
 
 ```text
 s3://agent-trajectory/lakehouse/token-plan/normalized/v005/dt=YYYY-MM-DD/
@@ -620,3 +631,31 @@ bash -n spark/submit_client_probe.sh
 真实集群探针只证明调度、回连和环境；业务正确性仍需完整小用户分片对照
 普通 Python 版的解析/失败数、轨迹、lineage 与 manifest。完整日期运行不会在
 探针通过后自动执行。
+
+## 四渠道按日发布
+
+DolphinScheduler 的四个 Shell 节点从活动 Spark checkout 调用
+`spark/submit_standardization.py`。每次传入一个业务日期。Worker 从现有生产配置
+继承公共集群参数，四个节点使用 `starter` 档。补数时在平台按日串行执行。
+
+| 节点参数 `--channel` | 原始目录（渠道下） | 标准化目录（渠道下） |
+| --- | --- | --- |
+| `tokenplan` | `token-plan/masked-raw/v002/dt=日期/` | `token-plan/normalized/v013/dt=日期/` |
+| `boyue` | `boyue-rich/masked-raw/v002/日期/` | `boyue-rich/normalized/v005/dt=日期/` |
+| `deepinfra` | `deep-infra/masked-raw/v002/dt=日期/` | `deep-infra/normalized/v005/dt=日期/` |
+| `freerouter` | `free-router/masked-raw/v002/dt=日期/` | `free-router/normalized/v010/dt=日期/` |
+
+原始请求生成候选轨迹后执行前缀去重，逐条核验被移除候选与最终代表的关系，
+合并原始来源。同一真实会话的保留分支编号从 0 连续递增。没有会话 ID 的
+保留轨迹使用分支号 0。
+
+每个 `part-000000.jsonl` 格式的分片按实际 UTF-8 字节数装入完整轨迹，计入行末换行。
+加入下一条会超过 1,000,000,000 字节时换片，超过该值的一条轨迹独占一片。
+现有标准化单 root 资源上限仍适用。分片和 `lineage.jsonl` 回读校验后先写
+`dt=日期/manifest.json`，再更新渠道版本根目录的 `manifest.json`。TokenPlan
+现有分类读取器接受至多 1,000,000,000 字节的分片。
+
+Driver 完成原始列表核验后，缺失日期、仅有目录标记或所选输入总字节为 0 的日期
+成功跳过。读取失败会报错。四个节点使用同一共享工作目录下的按日锁及根清单锁。
+相同源代码、配置与输入可重跑。已完成的日期校验并复用，日清单已写而根登记
+中断时可补登记。输入有变或目标对象冲突时保留原输出并报错。

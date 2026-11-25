@@ -396,35 +396,33 @@ class S3OutputStore(OutputStore):
         self.output_owner = output_owner
         self.resume_owned_output = resume_owned_output
 
-    def ensure_empty(self) -> None:
-        # This is a preflight, not a distributed lock. S3 callers must reserve
-        # a fresh prefix exclusively. Explicit retention permits only known
-        # run-scoped auxiliary files left by prior attempts, never business data.
-        if self.allow_existing_output:
-            return
+    def iter_output_names(self) -> Iterator[str]:
         paginator = self.client.get_paginator("list_objects_v2")
         for page in paginator.paginate(
             Bucket=self.location.bucket, Prefix=self.location.prefix
         ):
             if not isinstance(page, dict) or page.get("CommonPrefixes"):
-                raise ValueError("invalid S3 output listing; refusing initialization")
+                raise ValueError("invalid S3 output listing")
             contents = page.get("Contents", [])
             if not isinstance(contents, list):
-                raise TypeError("invalid S3 output listing; refusing initialization")
+                raise TypeError("invalid S3 output listing")
             for entry in contents:
                 key = entry.get("Key") if isinstance(entry, dict) else None
-                if (
-                    not self.retain_auxiliary
-                    or not isinstance(key, str)
-                    or not key.startswith(self.location.prefix)
-                    or not is_retained_s3_auxiliary_name(
-                        key[len(self.location.prefix) :]
-                    )
-                ):
-                    raise ValueError(
-                        "output prefix is not empty; use a fresh exclusive prefix "
-                        "or retain only recognized auxiliary objects"
-                    )
+                if not isinstance(key, str) or not key.startswith(self.location.prefix):
+                    raise ValueError("invalid key in S3 output listing")
+                yield key[len(self.location.prefix) :]
+
+    def ensure_empty(self) -> None:
+        # S3 callers reserve this prefix exclusively. Retention permits only
+        # recognized run-scoped auxiliary files from earlier attempts.
+        if self.allow_existing_output:
+            return
+        for name in self.iter_output_names():
+            if not self.retain_auxiliary or not is_retained_s3_auxiliary_name(name):
+                raise ValueError(
+                    "output prefix is not empty; use a fresh exclusive prefix "
+                    "or retain only recognized auxiliary objects"
+                )
 
     def initialize_run(self, run_id: str) -> None:
         _validate_run_id(run_id)
@@ -433,21 +431,18 @@ class S3OutputStore(OutputStore):
                 raise ValueError(
                     "owned resume requires an owner and forbids replacement"
                 )
-            for page in self.client.get_paginator("list_objects_v2").paginate(
-                Bucket=self.location.bucket, Prefix=self.location.prefix
-            ):
-                for item in page.get("Contents", []):
-                    if item["Key"] == self.location.key("manifest.json"):
-                        raise FileExistsError(
-                            "completed output must be validated or skipped, never resumed"
-                        )
-                    head = self.client.head_object(
-                        Bucket=self.location.bucket, Key=item["Key"]
+            for name in self.iter_output_names():
+                if name == "manifest.json":
+                    raise FileExistsError(
+                        "completed output must be validated or skipped, never resumed"
                     )
-                    if head.get("Metadata", {}).get("tf-owner") != self.output_owner:
-                        raise FileExistsError(
-                            "unowned output object; preserve existing files"
-                        )
+                head = self.client.head_object(
+                    Bucket=self.location.bucket, Key=self.location.prefix + name
+                )
+                if head.get("Metadata", {}).get("tf-owner") != self.output_owner:
+                    raise FileExistsError(
+                        "unowned output object; preserve existing files"
+                    )
             return
         self.ensure_empty()
 

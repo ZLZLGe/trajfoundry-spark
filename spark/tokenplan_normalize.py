@@ -60,7 +60,15 @@ def argument_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicit retry mode: reuse/replace objects in an existing S3 output prefix",
     )
-    parser.add_argument("--input-format", choices=("tokenplan", "boyue", "deepinfra"), default="tokenplan")
+    parser.add_argument(
+        "--input-format",
+        choices=("tokenplan", "boyue", "deepinfra", "freerouter"),
+        default="tokenplan",
+    )
+    parser.add_argument(
+        "--shard-workspace",
+        help="shared absolute work directory for daily 1 GB S3 shards",
+    )
     parser.add_argument("--shuffle-partitions", type=int)
     parser.add_argument("--read-parallelism", type=int)
     parser.add_argument(
@@ -113,6 +121,7 @@ def build_config(argv=None) -> SparkNormalizeConfig:
         input_uri=args.input_uri,
         output_uri=args.output_uri,
         input_format=args.input_format,
+        shard_workspace=args.shard_workspace,
         output_owner=args.output_owner,
         resume_owned_output=args.resume_owned_output,
         input_inventory_sha256=args.input_inventory_sha256,

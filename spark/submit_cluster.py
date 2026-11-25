@@ -22,6 +22,7 @@ PROTECTED_JOB_FLAGS = {
     "--input-uri",
     "--output-uri",
     "--input-format",
+    "--shard-workspace",
     "--prefix-shard",
     "--auto-prefix-shards",
     "--max-prefix-shards",
@@ -111,6 +112,11 @@ def parser() -> argparse.ArgumentParser:
         "--output-uri", help="fresh, exclusive s3://bucket/prefix/ output"
     )
     result.add_argument("--input-uri", required=True)
+    result.add_argument(
+        "--shard-workspace",
+        type=absolute,
+        help="shared scratch and locks for daily S3 shards",
+    )
     prefix = result.add_mutually_exclusive_group(required=True)
     prefix.add_argument("--prefix-shard", action="append")
     prefix.add_argument(
@@ -121,7 +127,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--max-prefix-shards", type=positive, default=1_000_000)
     result.add_argument(
         "--input-format",
-        choices=("tokenplan", "boyue", "deepinfra"),
+        choices=("tokenplan", "boyue", "deepinfra", "freerouter"),
         default="tokenplan",
     )
     result.add_argument("--endpoint-url", required=True)
@@ -324,6 +330,7 @@ def prepare_template(args, path: Path, *, driver: bool, pod_name: str) -> dict:
         args.project_root,
         args.arm_python,
         args.control_dir,
+        args.shard_workspace,
         args.output_dir,
         args.input_credentials_file,
         args.output_credentials_file,
@@ -454,6 +461,7 @@ def make_plan(args, *, run_id: str | None = None) -> dict:
         input_uri=args.input_uri,
         output_uri=output_uri,
         input_format=args.input_format,
+        shard_workspace=str(args.shard_workspace) if args.shard_workspace else None,
         prefix_shards=tuple(args.prefix_shard or ()),
         auto_prefix_shards=args.auto_prefix_shards,
         max_prefix_shards=args.max_prefix_shards,
@@ -566,6 +574,8 @@ def make_plan(args, *, run_id: str | None = None) -> dict:
             args.region_name,
         ]
     )
+    if args.shard_workspace:
+        command.extend(["--shard-workspace", str(args.shard_workspace)])
     if args.auto_prefix_shards:
         command.append("--auto-prefix-shards")
         command.extend(["--max-prefix-shards", str(args.max_prefix_shards)])
