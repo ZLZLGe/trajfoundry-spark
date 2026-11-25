@@ -10,9 +10,12 @@ from pathlib import Path
 
 from trajfoundry.spark import job
 from trajfoundry.spark.config import SparkNormalizeConfig
+from trajfoundry.spark.output import serialize_trajectory
+from trajfoundry.spark.prefix.job import _comparison_bucket, _record
 from trajfoundry.validation import validate_output
 
 from .test_spark_adapters import _tokenplan_envelope
+from .test_spark_build import _snapshot
 from .test_spark_job import local_spark as local_spark  # noqa: PLC0414 - pytest fixture
 from .test_spark_job import synthetic_reader
 
@@ -24,20 +27,17 @@ def _forbidden_output_client(*_args, **_kwargs):
 def test_build_publish_tasks_run_concurrently_and_cached_receipts_do_not_republish(
     local_spark, tmp_path, monkeypatch
 ) -> None:
-    # Ask the actual worker hash implementation for one real scope in each
-    # partition. This avoids depending on Driver/worker PYTHONHASHSEED values.
-    buckets = (
-        local_spark.sparkContext.parallelize(
-            [f"parallel-{index}" for index in range(32)], 2
-        )
-        .map(
-            lambda value: (job._scope_partition(("session", value, "whole")) % 2, value)
-        )
-        .collect()
-    )
+    # Select one retained trajectory per actual final comparison bucket.
     selected = {}
-    for partition_id, session in buckets:
-        selected.setdefault(partition_id, session)
+    for index in range(32):
+        session = f"parallel-{index}"
+        capture = _snapshot().model_copy(update={"session_id": session})
+        item = job.build_scope([capture])[0]
+        artifact = serialize_trajectory(item.node, item.origins)
+        order = _record(artifact, "tokenplan", "").key
+        selected.setdefault(_comparison_bucket(order, 2), session)
+        if len(selected) == 2:
+            break
     assert set(selected) == {0, 1}
     records = [
         (
@@ -56,8 +56,13 @@ def test_build_publish_tasks_run_concurrently_and_cached_receipts_do_not_republi
         # Consume a real trajectory first, not merely an empty partition. The
         # first task cannot finish until the other build task is also active.
         iterator = iter(artifacts)
-        first = next(iterator)
-        assert first[0] == "trajectory"
+        prefix = []
+        for event in iterator:
+            prefix.append(event)
+            if event[0] == "trajectory":
+                break
+        else:
+            raise AssertionError("expected a real trajectory in each publish partition")
         directory = Path(gate_path)
         with (directory / f"started-{partition_id}").open("x") as handle:
             handle.write("started\n")
@@ -67,7 +72,7 @@ def test_build_publish_tasks_run_concurrently_and_cached_receipts_do_not_republi
                 raise AssertionError("build/publish partitions were scheduled serially")
             time.sleep(0.02)
         for receipt in original_publish(
-            partition_id, chain([first], iterator), **kwargs
+            partition_id, chain(prefix, iterator), **kwargs
         ):
             # Exclusive markers also detect repeated execution when the Driver
             # reads toLocalIterator after the distributed completion action.

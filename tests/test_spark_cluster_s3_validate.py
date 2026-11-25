@@ -304,3 +304,27 @@ def test_validation_cannot_target_different_prefix_than_plan(completed_run):
     with pytest.raises(ValueError, match="differs from submitted plan"):
         validate.validate_run(run.args, run.plan)
     assert not run.client_calls
+
+
+def test_sharded_cluster_confirms_empty_without_reading_an_absent_manifest(
+    completed_run,
+):
+    run = completed_run
+    run.args.shard_workspace = "/share/test"
+    del run.job["manifest_sha256"]
+    run.job.update(status="skipped_empty", input_files=0, trajectories=0)
+    run.write_evidence()
+    report = validate.validate_run(run.args, run.plan)
+    assert report["passed"] and report["artifact_validation"] == "confirmed_empty_input"
+    assert not run.client.gets
+
+
+def test_nonempty_sharded_tokenplan_with_zero_trajectories_validates_manifest(completed_run):
+    run = completed_run
+    run.args.shard_workspace = "/share/test"
+    run.args.input_format = "tokenplan"
+    run.job.update(input_files=2, trajectories=0, accepted=0, quarantined_trajectories=0,
+                   quarantined_records=1, skipped_inputs=1, verified_trajectory_objects=0)
+    run.write_evidence()
+    assert validate.validate_run(run.args, run.plan)["passed"]
+    assert len(run.client.gets) == 1

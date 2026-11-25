@@ -1,8 +1,8 @@
 """Streaming byte-balanced planning for Spark missing-session user scopes.
 
 Only lightweight request metadata is sorted. A request is indivisible and byte
-chunks deliberately form aggregation boundaries: prefix matching and mounting
-remain local to each chunk, rather than being inferred during this planning.
+chunks bound snapshot building and mounting. Publication can subsequently
+compare normalized message prefixes across chunks in the same business date.
 """
 
 from __future__ import annotations

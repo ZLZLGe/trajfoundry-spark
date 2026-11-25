@@ -68,9 +68,24 @@ class SparkNormalizeConfig:
     max_routing_bytes: int = 4 * 1024 * 1024 * 1024
     max_routing_snapshots: int = 2_000_000
     max_root_bytes: int = 2 * 1024 * 1024 * 1024
+    # Enable daily JSONL shards. The Driver and Executors share this POSIX path.
+    shard_workspace: str | None = None
 
     def __post_init__(self) -> None:
         import re
+
+        if self.shard_workspace is not None and (
+            not Path(self.shard_workspace).is_absolute()
+            or not self.output_uri.startswith("s3://")
+            or self.allow_existing_output
+            or self.resume_owned_output
+            or self.output_owner
+            or self.input_format
+            not in {"tokenplan", "boyue", "deepinfra", "freerouter"}
+        ):
+            raise ValueError(
+                "daily shards require a shared absolute workspace and exclusive S3 output"
+            )
 
         for name in ("output_owner", "input_inventory_sha256"):
             value = getattr(self, name)

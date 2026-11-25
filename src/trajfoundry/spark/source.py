@@ -1,6 +1,6 @@
 """Executor-local S3 shard readers for the Spark normalizer.
 
-The driver never lists input objects.  A Spark discovery partition may list
+Daily sharded mode fingerprints paginated object metadata on the Driver.  A Spark discovery partition may list
 only the immediate user-directory prefixes with S3's delimiter API; the small
 bounded result is collected by the driver.  Normal Spark partitions then own
 one or more relative prefix shards and list/read objects with short-lived S3
@@ -51,7 +51,7 @@ def _selected(source_ref: str, input_format: str) -> bool:
     if input_format == "boyue":
         return basename == "raw.json"
     if input_format == "freerouter":
-        return basename.endswith(".json")
+        return source_ref != "manifest.json" and basename.endswith(".json")
     if input_format == "tokenplan":
         return basename.startswith("req_") and basename.endswith(".json")
     if input_format == "sxf":
@@ -105,26 +105,46 @@ def _input_client(
     )
 
 
-def _listed_objects(client, location, shard, input_format):
-    if not shard or shard.startswith("/") or ".." in shard.split("/") or "\\" in shard:
+def _listed_objects(client, location, shard, input_format, *, check_pages=False):
+    if shard is not None and (
+        not shard or shard.startswith("/") or ".." in shard.split("/") or "\\" in shard
+    ):
         raise ValueError("unsafe input shard")
     root_only = shard == "."
-    if root_only and input_format != "deepinfra":
-        raise ValueError("root-only listing is supported for DeepInfra archives")
-    prefix = location.prefix if root_only else f"{location.prefix}{shard}"
+    if root_only and input_format not in {"deepinfra", "freerouter"}:
+        raise ValueError("root-only listing requires DeepInfra or FreeRouter archives")
+    prefix = (
+        location.prefix if root_only or shard is None else f"{location.prefix}{shard}"
+    )
     pages = client.get_paginator("list_objects_v2").paginate(
         Bucket=location.bucket,
         Prefix=prefix,
         **({"Delimiter": "/"} if root_only else {}),
     )
+    complete = False
     for page in pages:
-        for item in page.get("Contents", ()) or ():
-            key = item.get("Key")
+        if not isinstance(page, dict) or (not root_only and page.get("CommonPrefixes")):
+            raise OSError("invalid input object listing")
+        contents = page.get("Contents", ())
+        if not isinstance(contents, (list, tuple)):
+            raise OSError("invalid input object listing contents")
+        if check_pages:
             if (
-                not isinstance(key, str)
-                or not key.startswith(prefix)
-                or key.endswith("/")
+                complete
+                or type(page.get("IsTruncated")) is not bool
+                or page.get("Prefix") != prefix
             ):
+                raise OSError("incomplete or unrelated input listing")
+            complete = not page["IsTruncated"]
+            if not complete and not page.get("NextContinuationToken"):
+                raise OSError("truncated input listing without continuation")
+        for item in contents:
+            key = item.get("Key") if isinstance(item, dict) else None
+            if not isinstance(key, str) or not key.startswith(prefix):
+                if check_pages:
+                    raise OSError("invalid key in input object listing")
+                continue
+            if key.endswith("/"):
                 continue
             source_ref = key[len(location.prefix) :]
             if root_only and "/" in source_ref:
@@ -142,6 +162,8 @@ def _listed_objects(client, location, shard, input_format):
             ):
                 raise TypeError("S3 listing entry has invalid size or ETag")
             yield source_ref, size, etag
+    if check_pages and not complete:
+        raise OSError("input listing did not reach its final page")
 
 
 def discover_prefix_shards(
@@ -197,7 +219,7 @@ def discover_prefix_shards(
                 # so returning an empty shard list would silently omit data.
                 saw_nested_content = True
             if "/" not in source_ref and _selected(source_ref, input_format):
-                if input_format == "deepinfra":
+                if input_format in {"deepinfra", "freerouter"}:
                     seen.add(".")
                     if len(seen) > max_prefix_shards:
                         raise RuntimeError(

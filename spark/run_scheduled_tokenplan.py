@@ -261,7 +261,8 @@ def main(argv=None):
         if os.geteuid() != args.run_as_user:
             raise ScheduledError("submitter_pod_uid_mismatch")
         stage = "storage_preflight"
-        check_storage(args)
+        if not args.shard_workspace:
+            check_storage(args)
         stage = "execute_and_validate"
         execute(args, run_dir, command)
         return 0

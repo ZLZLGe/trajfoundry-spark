@@ -14,6 +14,8 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
+from dataclasses import replace
 from itertools import chain, groupby
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,11 @@ from .output import (
     serialize_trajectory,
 )
 from .paths import DIAGNOSTICS_DIRECTORY
+from .prefix.job import POLICY as PREFIX_POLICY
+from .prefix.job import clean_trajectories
+from .sharded_day import ShardedDay, open_day
+from .shards import FORMAT as SHARD_FORMAT
+from .shards import TARGET_BYTES
 from .sort import repartition_and_sort
 from .source import (
     discover_prefix_shards,
@@ -57,6 +64,7 @@ from .source import (
 from .storage import create_output_store
 
 LOGGER = logging.getLogger(__name__)
+_LINEAGE_BLOCK_BYTES = 1024 * 1024
 _MAX_TRAJECTORY_BYTES = 2 * 1024 * 1024 * 1024
 _RUNTIME_SOURCE_HASH: str | None = None
 
@@ -500,6 +508,7 @@ def _publish_partition(
     output_credentials_path: str | None = None,
     retain_s3_auxiliary: bool = False,
     output_owner: str | None = None,
+    bundle_dir: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     if retain_s3_auxiliary and (
         not isinstance(run_id, str)
@@ -531,14 +540,19 @@ def _publish_partition(
     counts: dict[str, int] = defaultdict(int)
     # Sort only serialized lineage/diagnostics on local disk, never all full
     # trajectories in this partition. The DB is ephemeral task metadata.
-    with tempfile.TemporaryDirectory(
-        prefix=f"trajfoundry-publish-{partition_id}-"
-    ) as work:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix=f"trajfoundry-publish-{partition_id}-"
+        ) as work,
+        ExitStack() as handles,
+    ):
+        bundle = None
         database = sqlite3.connect(str(Path(work) / "metadata.sqlite"))
         database.execute("PRAGMA temp_store=FILE")
         database.execute("PRAGMA cache_size=-2048")
         database.execute(
-            "CREATE TABLE lines (kind TEXT, key TEXT, line BLOB, PRIMARY KEY(kind,key))"
+            "CREATE TABLE lines (kind TEXT, key TEXT, line BLOB, block INTEGER DEFAULT 0, "
+            "PRIMARY KEY(kind,key,block))"
         )
         try:
             for kind, built in artifacts:
@@ -565,10 +579,10 @@ def _publish_partition(
                             reason_counts[reason] += 1
                     # S3 keeps summary counts only. Diagnostic details remain
                     # available for filesystem output, without S3 sidecars.
-                    if store.local_path is None:
+                    if store.local_path is None or bundle_dir is not None:
                         continue
                     database.execute(
-                        "INSERT INTO lines VALUES (?,?,?)",
+                        "INSERT INTO lines(kind,key,line) VALUES (?,?,?)",
                         (
                             "diagnostic",
                             built["source_ref"],
@@ -587,34 +601,45 @@ def _publish_partition(
                     built.origins,
                     max_bytes=_MAX_TRAJECTORY_BYTES,
                 )
-                description = store.put_bytes(artifact.filename, artifact.payload)
-                # Verify the actual stored bytes before an Executor can emit
-                # a successful receipt. This distributes S3 read-back across
-                # build tasks instead of serially downloading on the Driver.
-                store.verify(description)
-                database.execute(
-                    "INSERT INTO lines VALUES (?,?,?)",
-                    (
-                        "objects",
-                        artifact.trajectory_id,
-                        dumps(
-                            {
-                                **description.manifest_entry(),
-                                "trajectory_id": artifact.trajectory_id,
-                            }
+                if bundle_dir is None:
+                    description = store.put_bytes(artifact.filename, artifact.payload)
+                    store.verify(description)
+                    entry = description.manifest_entry()
+                    key = artifact.trajectory_id
+                else:
+                    if bundle is None:
+                        bundle = handles.enter_context(
+                            tempfile.NamedTemporaryFile(
+                                dir=bundle_dir,
+                                prefix=f"bundle-{partition_id}-",
+                                delete=False,
+                            )
                         )
-                        + b"\n",
-                    ),
+                    entry = artifact.description.manifest_entry()
+                    entry["offset"] = bundle.tell()
+                    bundle.write(artifact.payload)
+                    key = f"{output_objects:020d}"
+                entry["trajectory_id"] = artifact.trajectory_id
+                database.execute(
+                    "INSERT INTO lines(kind,key,line) VALUES ('objects',?,?)",
+                    (key, dumps(entry) + b"\n"),
                 )
                 output_objects += 1
-                database.execute(
-                    "INSERT INTO lines VALUES (?,?,?)",
+                # A merged lineage can exceed SQLite's single-value limit.
+                # Split only its temporary storage, preserving the single JSONL row.
+                line = memoryview(lineage_line(artifact))
+                database.executemany(
+                    "INSERT INTO lines(kind,key,line,block) VALUES ('lineage',?,?,?)",
                     (
-                        "lineage",
-                        artifact.trajectory_id,
-                        lineage_line(artifact),
+                        (
+                            artifact.trajectory_id,
+                            line[start : start + _LINEAGE_BLOCK_BYTES],
+                            start,
+                        )
+                        for start in range(0, len(line), _LINEAGE_BLOCK_BYTES)
                     ),
                 )
+                del line
                 if is_strict_sample(built.node):
                     accepted += 1
                 else:
@@ -626,7 +651,9 @@ def _publish_partition(
             database.commit()
             parts = {}
             for kind in ("lineage", "diagnostic", "objects"):
-                if kind == "diagnostic" and store.local_path is None:
+                if kind == "diagnostic" and (
+                    store.local_path is None or bundle_dir is not None
+                ):
                     continue
                 identity = f"{run_id}_" if retain_s3_auxiliary else ""
                 part_basename = f"._{kind}_part_{identity}{partition_id:06d}.ndjson"
@@ -634,7 +661,8 @@ def _publish_partition(
                 path = Path(work) / part_basename
                 with path.open("wb") as handle:
                     for (line,) in database.execute(
-                        "SELECT line FROM lines WHERE kind=? ORDER BY key", (kind,)
+                        "SELECT line FROM lines WHERE kind=? ORDER BY key,block",
+                        (kind,),
                     ):
                         handle.write(line)
                 if path.stat().st_size:
@@ -646,6 +674,7 @@ def _publish_partition(
     yield {
         "partition_id": partition_id,
         "object_count": output_objects,
+        **({"bundle": Path(bundle.name).name} if bundle is not None else {}),
         **parts,
         **counts,
         "accepted": accepted,
@@ -669,7 +698,9 @@ def _config_hash(config: SparkNormalizeConfig) -> str:
         "max_prefix_shards": config.max_prefix_shards,
         "normalizer_revision": NORMALIZER_REVISION,
         "spark_conf": config.spark_conf(),
-        "spark_execution_revision": "bounded-components-v6-single-record-spill",
+        "spark_execution_revision": "published-prefix-dense-branches-v1",
+        "prefix_rules": PREFIX_POLICY.rules,
+        "prefix_extra_information": PREFIX_POLICY.extra_information,
         "retain_s3_auxiliary": config.retain_s3_auxiliary,
         "diagnostic_details": "filesystem_only",
         "max_output_objects": config.max_output_objects,
@@ -684,6 +715,12 @@ def _config_hash(config: SparkNormalizeConfig) -> str:
         "max_routing_bytes": config.max_routing_bytes,
         "max_routing_snapshots": config.max_routing_snapshots,
     }
+    if config.shard_workspace:
+        payload.update(
+            output_layout=SHARD_FORMAT,
+            target_shard_bytes=TARGET_BYTES,
+            source_hash=_source_package_hash(),
+        )
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
 
 
@@ -780,12 +817,43 @@ def _resolve_prefix_shards(
     return shards_value
 
 
+def _verify_final_inventory(context, config, parallelism):
+    if config.input_inventory_sha256:
+        from .source import inventory_fingerprint, inventory_item, merge_inventory
+
+        # Resolve prefixes again, so newly created date-root/model/minute
+        # directories cannot escape the completion check.
+        final_shards = _resolve_prefix_shards(context, config)
+        final_inventory = (
+            context.parallelize(
+                list(final_shards), max(1, min(len(final_shards), parallelism))
+            )
+            .mapPartitions(
+                lambda part: list_shard_objects(
+                    part,
+                    input_uri=config.input_uri,
+                    input_format=config.input_format,
+                    endpoint_url=config.endpoint_url,
+                    region_name=config.region_name,
+                    input_credentials_path=config.input_credentials_path,
+                )
+            )
+            .map(inventory_item)
+            .fold((0, 0, 0), merge_inventory)
+        )
+        if inventory_fingerprint(final_inventory) != config.input_inventory_sha256:
+            raise RuntimeError(
+                "input inventory changed during processing; no manifest published"
+            )
+
+
 def _run_spark_job(
     config: SparkNormalizeConfig,
     *,
     accumulator: DiskManifestAccumulator,
     driver_work: Path,
     cleanup: list,
+    publication: ShardedDay | None = None,
     spark: Any | None = None,
     source_reader: Callable[..., Any] = _read_partition,
     client_factory: Callable[..., Any] = create_s3_client,
@@ -824,13 +892,17 @@ def _run_spark_job(
     reporter = SparkProgressReporter(context)
     reporter.start()
     cleanup.append(reporter)
+    bundle_dir = str(publication.work) if publication else None
+    stage_uri = str(publication.work / "stage") if publication else config.output_uri
+    retain_auxiliary = config.retain_s3_auxiliary and publication is None
+    credentials = None if publication else config.output_credentials_path
     store = create_output_store(
-        config.output_uri,
+        stage_uri,
         config.endpoint_url,
         config.region_name,
         client_factory,
-        output_credentials_path=config.output_credentials_path,
-        retain_s3_auxiliary=config.retain_s3_auxiliary,
+        output_credentials_path=credentials,
+        retain_s3_auxiliary=retain_auxiliary,
         allow_existing_output=config.allow_existing_output,
         output_owner=config.output_owner,
         resume_owned_output=config.resume_owned_output,
@@ -1062,18 +1134,28 @@ def _run_spark_job(
             ),
         )
     )
-    published = built.mapPartitionsWithIndex(
+    cleaned = clean_trajectories(
+        built,
+        dataset=config.input_format,
+        input_uri=config.input_uri,
+        partitions=shuffle_partitions,
+        max_root_bytes=config.max_root_bytes,
+        max_bytes=_MAX_TRAJECTORY_BYTES,
+        cleanup=cleanup,
+    )
+    published = cleaned.mapPartitionsWithIndex(
         lambda index, part: _publish_partition(
             index,
             part,
-            output_uri=config.output_uri,
+            output_uri=stage_uri,
+            bundle_dir=bundle_dir,
             endpoint_url=config.endpoint_url,
             region_name=config.region_name,
             max_objects=config.max_partition_objects,
             client_factory=client_factory,
             run_id=run_id,
-            output_credentials_path=config.output_credentials_path,
-            retain_s3_auxiliary=config.retain_s3_auxiliary,
+            output_credentials_path=credentials,
+            retain_s3_auxiliary=retain_auxiliary,
             output_owner=config.output_owner,
         )
     ).persist(StorageLevel.DISK_ONLY)
@@ -1118,7 +1200,11 @@ def _run_spark_job(
                     # S3 objects were read-back verified in the publishing
                     # task before the immutable inventory receipt was written.
                     # Keep the local recheck for shared-filesystem tampering.
-                    if store.local_path is not None:
+                    if publication is not None:
+                        publication.plan.add(
+                            item["bundle"], entry["offset"], description
+                        )
+                    elif store.local_path is not None:
                         store.verify(description)
                     accumulator.add_object(description, entry["trajectory_id"])
                     read_objects += 1
@@ -1131,12 +1217,39 @@ def _run_spark_job(
         _merge_counts(accumulator, [item])
         # One small result per partition, never a list of its output descriptors.
         results.append(item)
+    prefix_stats = {
+        name: sum(item.get("prefix_" + name, 0) for item in results)
+        for name in (
+            "candidates",
+            "kept",
+            "removed_equal",
+            "removed_prefix",
+            "verified_removed",
+        )
+    }
+    removed = prefix_stats["removed_equal"] + prefix_stats["removed_prefix"]
+    if (
+        prefix_stats["candidates"] != output_objects + removed
+        or prefix_stats["kept"] != output_objects
+        or prefix_stats["verified_removed"] != removed
+        or accumulator.stats.accepted + accumulator.stats.quarantined_trajectories
+        != output_objects
+    ):
+        raise ValueError(
+            "prefix decisions do not reconcile with published objects; no manifest published"
+        )
+    LOGGER.info("Spark prefix comparison and final witness counts: %s", prefix_stats)
     error_count = accumulator.stats.reason_counts.get("parse_failure", 0)
     for reason in ("parse_failure", "non_trajectory_endpoint"):
         count = accumulator.stats.reason_counts.get(reason, 0)
         if count:
             accumulator.stats.skip_reason_counts[reason] = count
 
+    accumulator.validate_dense_branches()
+    if config.allow_existing_output or config.resume_owned_output:
+        # A retry can encounter old sparse branch names even when every new
+        # trajectory was read-back verified. Preserve prior lineage on a mismatch.
+        accumulator.validate_retry_inventory(store.iter_output_names())
     reporter.set_phase("merge_sidecars")
     with tempfile.TemporaryDirectory(prefix="trajfoundry-lineage-") as temp_dir:
         part_descriptions = [
@@ -1147,13 +1260,20 @@ def _run_spark_job(
             ("lineage", "lineage.jsonl"),
             ("diagnostic", f"{DIAGNOSTICS_DIRECTORY}/input_diagnostics.ndjson"),
         ):
-            if kind == "diagnostic" and store.local_path is None:
+            if kind == "diagnostic" and (
+                store.local_path is None or publication is not None
+            ):
                 continue
             entries = sorted(
                 (item[f"{kind}_part"] for item in results if f"{kind}_part" in item),
                 key=lambda entry: entry["path"],
             )
             if kind == "diagnostic" and not entries:
+                continue
+            if publication is not None:
+                lineage_description = publication.merge_lineage(entries)
+                accumulator.add_object(lineage_description)
+                part_descriptions.extend(entries)
                 continue
             part_paths = []
             for offset, entry in enumerate(entries):
@@ -1180,7 +1300,7 @@ def _run_spark_job(
     # explicit S3 mode for accounts without DeleteObject, not a swallowed
     # cleanup failure: immutable run-scoped auxiliaries are not manifest files.
     retained_auxiliary_objects = 0
-    if config.retain_s3_auxiliary:
+    if retain_auxiliary:
         retained_auxiliary_objects = len(part_descriptions)
         LOGGER.info(
             "Spark auxiliary retention: mode=retain scope=current_run objects=%d",
@@ -1191,41 +1311,25 @@ def _run_spark_job(
         for entry in part_descriptions:
             store.delete(entry["path"])
     reporter.set_phase("publish_manifest")
-    if config.input_inventory_sha256:
-        from .source import inventory_fingerprint, inventory_item, merge_inventory
-
-        # Resolve prefixes again, so newly created date-root/model/minute
-        # directories cannot escape the completion check.
-        final_shards = _resolve_prefix_shards(context, config)
-        final_inventory = (
-            context.parallelize(
-                list(final_shards), max(1, min(len(final_shards), parallelism))
-            )
-            .mapPartitions(
-                lambda part: list_shard_objects(
-                    part,
-                    input_uri=config.input_uri,
-                    input_format=config.input_format,
-                    endpoint_url=config.endpoint_url,
-                    region_name=config.region_name,
-                    input_credentials_path=config.input_credentials_path,
-                )
-            )
-            .map(inventory_item)
-            .fold((0, 0, 0), merge_inventory)
+    if publication is None:
+        _verify_final_inventory(context, config, parallelism)
+        manifest_path = driver_work / "manifest.json"
+        accumulator.write_manifest(manifest_path)
+        manifest_description = store.put_file(
+            "manifest.json",
+            manifest_path,
+            content_type="application/json",
         )
-        if inventory_fingerprint(final_inventory) != config.input_inventory_sha256:
-            raise RuntimeError(
-                "input inventory changed during processing; no manifest published"
-            )
-    manifest_path = driver_work / "manifest.json"
-    accumulator.write_manifest(manifest_path)
-    manifest_description = store.put_file(
-        "manifest.json",
-        manifest_path,
-        content_type="application/json",
-    )
-    accumulator.add_object(manifest_description)
+        accumulator.add_object(manifest_description)
+        publication_result = {"manifest_sha256": manifest_description.sha256}
+    else:
+        publication_result = publication.finish(
+            context,
+            accumulator.stats.__dict__,
+            prefix_stats,
+            lineage_description,
+            lambda: _verify_final_inventory(context, config, parallelism),
+        )
     store.finish_run()
     # Manifest is not recursively included in its own file list.
     return {
@@ -1242,18 +1346,27 @@ def _run_spark_job(
         "output_objects": accumulator.object_count,
         "verified_trajectory_objects": output_objects,
         "retained_auxiliary_objects": retained_auxiliary_objects,
-        "auxiliary_retention_mode": "retain"
-        if config.retain_s3_auxiliary
-        else "delete",
+        "auxiliary_retention_mode": "retain" if retain_auxiliary else "delete",
         "retention_scope": "current_run",
-        "manifest_sha256": manifest_description.sha256,
+        **publication_result,
         "diagnostics": diagnostic_description,
         "runtime_consistency": runtime_consistency,
+        "prefix_deduplication": prefix_stats,
         "shuffle_partitions": shuffle_partitions,
         "performance": {
             "total_seconds": round(time.monotonic() - started, 3),
             "read_parse_plan_seconds": round(planning_seconds, 3),
             "byte_plan_seconds": round(byte_plan_seconds, 3),
+            "prefix_shuffle_payload_bytes": sum(
+                item.get("prefix_shuffle_bytes", 0) for item in results
+            ),
+            "prefix_max_partition_scratch_bytes": max(
+                (item.get("prefix_scratch_bytes", 0) for item in results), default=0
+            ),
+            "prefix_max_partition_scan_seconds": max(
+                (item.get("prefix_scan_millis", 0) for item in results), default=0
+            )
+            / 1000,
             "sessionless_partitioning": "normalized-bytes-v1",
             "sessionless_input_bytes": sessionless_input_bytes,
             "sessionless_chunks": sessionless_chunks,
@@ -1290,13 +1403,26 @@ def run_spark_job(
 ) -> dict[str, Any]:
     """Publish v4 output with task/Driver inventories streamed through local disk."""
     started_at_ms = unix_ms()
-    with tempfile.TemporaryDirectory(prefix="trajfoundry-driver-") as work:
-        path = Path(work)
+    config_hash = _config_hash(config)
+    with ExitStack() as stack:
+        publication = None
+        if config.shard_workspace:
+            publication = stack.enter_context(
+                open_day(config, client_factory, config_hash)
+            )
+            if publication.previous is not None:
+                return publication.previous
+            config = replace(config, input_inventory_sha256=publication.fingerprint)
+        path = Path(
+            stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="trajfoundry-driver-")
+            )
+        )
         with DiskManifestAccumulator(
             path / "manifest.sqlite",
             input_root=config.input_uri,
             input_format=config.input_format,
-            config_hash=_config_hash(config),
+            config_hash=config_hash,
             started_at_ms=started_at_ms,
         ) as accumulator:
             cleanup = []
@@ -1306,6 +1432,7 @@ def run_spark_job(
                     accumulator=accumulator,
                     driver_work=path,
                     cleanup=cleanup,
+                    publication=publication,
                     spark=spark,
                     source_reader=source_reader,
                     client_factory=client_factory,

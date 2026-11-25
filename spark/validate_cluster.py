@@ -103,7 +103,10 @@ def read_reports(path: Path) -> tuple[dict, dict]:
                     continue
                 if (
                     isinstance(value, dict)
-                    and "manifest_sha256" in value
+                    and (
+                        "manifest_sha256" in value
+                        or value.get("status") == "skipped_empty"
+                    )
                     and "input_files" in value
                 ):
                     jobs.append(value)
@@ -237,7 +240,10 @@ def validate_run(args, plan: dict) -> dict:
     containers = status.get("containerStatuses", [])
     runtime, job = read_reports(args.control_dir / "driver.log")
     zero_trajectories_accounted = (
-        getattr(args, "input_format", None) in {"boyue", "deepinfra"}
+        (
+            getattr(args, "shard_workspace", None)
+            or getattr(args, "input_format", None) in {"boyue", "deepinfra"}
+        )
         and all(
             type(job.get(name)) is int and job[name] >= 0
             for name in (
@@ -256,6 +262,14 @@ def validate_run(args, plan: dict) -> dict:
         == job["verified_trajectory_objects"]
         == 0
         and job["input_files"] == job["quarantined_records"] + job["skipped_inputs"]
+    )
+    skipped_empty = bool(getattr(args, "shard_workspace", None)) and (
+        job.get("status") == "skipped_empty"
+        and type(job.get("input_files")) is int
+        and job["input_files"] == 0
+        and type(job.get("trajectories")) is int
+        and job["trajectories"] == 0
+        and "manifest_sha256" not in job
     )
     checks = {
         "driver_identity": metadata.get("name") == plan["driver_pod"]
@@ -278,13 +292,20 @@ def validate_run(args, plan: dict) -> dict:
         and runtime.get("python_executable") == str(args.arm_python),
         "job_completed": job.get("output_backend") == backend
         and job.get("output_uri") == output_uri
-        and type(job.get("input_files")) is int
-        and job["input_files"] > 0
-        and type(job.get("trajectories")) is int
-        and (job["trajectories"] > 0 or zero_trajectories_accounted),
+        and (
+            skipped_empty
+            or (
+                type(job.get("input_files")) is int
+                and job["input_files"] > 0
+                and type(job.get("trajectories")) is int
+                and (job["trajectories"] > 0 or zero_trajectories_accounted)
+            )
+        ),
     }
     # Do not touch artifacts/credentials for the wrong or an unsuccessful run.
-    if all(checks.values()):
+    if all(checks.values()) and skipped_empty:
+        checks["empty_day_confirmed"] = True
+    elif all(checks.values()):
         actual_hash = (
             file_sha256(root / "manifest.json")
             if root is not None
@@ -299,7 +320,9 @@ def validate_run(args, plan: dict) -> dict:
         "passed": all(checks.values()),
         "checks": checks,
         "validation_mode": args.validation_mode,
-        "artifact_validation": "bounded_full_output"
+        "artifact_validation": "confirmed_empty_input"
+        if skipped_empty
+        else "bounded_full_output"
         if args.validation_mode == "small"
         else "manifest_hash_only",
         "driver_pod": plan["driver_pod"],

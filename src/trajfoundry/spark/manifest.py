@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..export import SCHEMA_VERSION, ExportStats
-from ..feedback import feedback_fields, unix_ms
+from ..export import (
+    SCHEMA_VERSION,
+    ExportStats,
+    decode_session_filename,
+    session_filename,
+)
+from ..feedback import feedback_fields, is_trajectory_data_file, unix_ms
 from ..json_codec import dumps
 from .output import SparkObjectDescription
 
@@ -62,6 +68,63 @@ class DiskManifestAccumulator:
                 "duplicate trajectory identity or filename; no manifest published"
             ) from error
         self.object_count += 1
+
+    def validate_retry_inventory(self, listed_names: Iterable[str]) -> None:
+        """Require the reused prefix to contain exactly this run's trajectory files."""
+        db = self.connection
+        db.execute("CREATE TEMP TABLE unlisted(path TEXT PRIMARY KEY) WITHOUT ROWID")
+        try:
+            db.execute(
+                "INSERT INTO unlisted SELECT path FROM objects WHERE trajectory_id IS NOT NULL"
+            )
+            for name in listed_names:
+                if is_trajectory_data_file(name):
+                    found = db.execute("DELETE FROM unlisted WHERE path=?", (name,))
+                    if found.rowcount != 1:
+                        raise FileExistsError(
+                            f"unexpected trajectory in reused S3 output: {name}"
+                        )
+            missing = db.execute("SELECT path FROM unlisted LIMIT 1").fetchone()
+            if missing:
+                raise FileNotFoundError(
+                    f"missing trajectory in reused S3 output: {missing[0]}"
+                )
+        finally:
+            db.execute("DROP TABLE unlisted")
+
+    def validate_dense_branches(self) -> None:
+        """Check actual published filenames before committing a new Spark manifest."""
+        db = self.connection
+        db.execute(
+            "CREATE TEMP TABLE families(name TEXT PRIMARY KEY, lo INTEGER, hi INTEGER, n INTEGER)"
+        )
+
+        def branches():
+            for path, identifier in db.execute(
+                "SELECT path,trajectory_id FROM objects WHERE trajectory_id IS NOT NULL"
+            ):
+                if path.startswith("no_session_id_"):
+                    if path != f"no_session_id_{identifier}_sub_0.jsonl":
+                        raise ValueError("invalid sessionless trajectory filename")
+                    continue
+                family, branch = decode_session_filename(path)
+                if session_filename(family, branch) != path:
+                    raise ValueError("noncanonical trajectory filename")
+                yield family, branch, branch
+
+        try:
+            # Canonical paths are unique in objects, so each number is unique.
+            db.executemany(
+                "INSERT INTO families VALUES(?,?,?,1) ON CONFLICT(name) DO UPDATE SET "
+                "lo=min(lo,excluded.lo),hi=max(hi,excluded.hi),n=n+1",
+                branches(),
+            )
+            if db.execute(
+                "SELECT 1 FROM families WHERE lo!=0 OR hi!=n-1 LIMIT 1"
+            ).fetchone():
+                raise ValueError("nonconsecutive branch numbers; no manifest published")
+        finally:
+            db.execute("DROP TABLE families")
 
     def write_manifest(
         self,
