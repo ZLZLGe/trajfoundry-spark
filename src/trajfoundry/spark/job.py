@@ -804,6 +804,7 @@ def _resolve_prefix_shards(
                 region_name=config.region_name,
                 input_credentials_path=config.input_credentials_path,
                 max_prefix_shards=config.max_prefix_shards,
+                check_pages=config.shard_workspace is not None,
             )
         )
         .collect()

@@ -306,6 +306,8 @@ class Completeness(StrictModel):
 
 class TrajectoryNode(StrictModel):
     messages: list[Message]
+    # Older output rows omit this flag and use the original quality rules.
+    is_post_compaction: bool | None = None
     multimodal_file_mapping: list[MediaMapping] = Field(default_factory=list)
     tools: list[ToolDefinition]
     agent_messages: list[AgentMessageRecord] = Field(default_factory=list)
@@ -335,6 +337,7 @@ class TrajectoryNode(StrictModel):
     completeness_tag: (
         Literal[
             "orphan_sub",
+            "linked_subagent_segment",
             "complete_main_no_sub",
             "incomplete_main_no_sub",
             "complete_main_with_complete_sub",

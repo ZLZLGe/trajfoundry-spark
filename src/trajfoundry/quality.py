@@ -94,13 +94,17 @@ def _visible_json_text(value: Any) -> str:
     except UnicodeEncodeError as error:
         if error.encoding != "utf-8" or error.reason != "surrogates not allowed":
             raise
-    return json.dumps(
-        value,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return (
+        json.dumps(
+            value,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        .encode("utf-8", errors="backslashreplace")
+        .decode("utf-8")
+    )
 
 
 def _visible_token_value(value: Any) -> Any:
@@ -149,9 +153,7 @@ def _visible_token_text(text: str) -> str:
         if visible is _OMITTED_PAYLOAD or visible != value:
             pieces.append(text[cursor : match.start()])
             pieces.append(
-                " "
-                if visible is _OMITTED_PAYLOAD
-                else _visible_json_text(visible)
+                " " if visible is _OMITTED_PAYLOAD else _visible_json_text(visible)
             )
             cursor = end
         search_from = end
@@ -163,11 +165,7 @@ def _value_tokens(value: Any) -> int:
     visible = _visible_token_value(value)
     if visible is _OMITTED_PAYLOAD:
         return 0
-    text = (
-        visible
-        if isinstance(visible, str)
-        else _visible_json_text(visible)
-    )
+    text = visible if isinstance(visible, str) else _visible_json_text(visible)
     return estimate_tokens(text)
 
 
@@ -243,6 +241,8 @@ def _matches_type(value: Any, declared: list[str]) -> bool:
 def check_tool_calls(
     messages: list[Message],
     tools: list[Any],
+    *,
+    respect_open_tool_schemas: bool = False,
 ) -> tuple[ToolCallCheck, list[str]]:
     definitions = {tool.name: tool for tool in tools}
     check = ToolCallCheck()
@@ -278,7 +278,12 @@ def check_tool_calls(
 
             check.checked_calls += 1
             reasons: list[str] = []
-            extra = sorted(set(arguments) - set(properties))
+            extra = (
+                []
+                if respect_open_tool_schemas
+                and parameters.get("additionalProperties") is True
+                else sorted(set(arguments) - set(properties))
+            )
             required = parameters.get("required", [])
             required = required if isinstance(required, list) else []
             missing_required: list[str] = []
@@ -428,16 +433,59 @@ def _pairing_issues(messages: list[Message]) -> list[AuditIssue]:
     return issues
 
 
-def _has_final_assistant_turn(messages: list[Message]) -> bool:
+def _has_final_assistant_turn(
+    messages: list[Message], *, require_visible: bool
+) -> bool:
     return bool(
-        messages and messages[-1].role == "assistant" and not messages[-1].tool_calls
+        messages
+        and messages[-1].role == "assistant"
+        and not messages[-1].tool_calls
+        and (not require_visible or messages[-1].content.strip())
     )
 
 
-def _local_complete(node: TrajectoryNode, pairing: list[AuditIssue]) -> bool:
-    if pairing:
-        return False
-    return _has_final_assistant_turn(node.messages)
+def has_reasoning(message: Message) -> bool:
+    return bool(
+        (message.reasoning_content or "").strip()
+        or message.reasoning is not None
+        or message.reasoning_details
+    )
+
+
+def _assistant_without_action(message: Message) -> bool:
+    return message.role == "assistant" and not (
+        message.content.strip() or message.tool_calls
+    )
+
+
+def _opening_context_issue(node: TrajectoryNode) -> AuditIssue | None:
+    if node.instructions.strip() or any(
+        item.origin == "history"
+        for item in (*node.compaction_items, *node.agent_messages)
+    ):
+        return None
+    for position, message in enumerate(node.messages):
+        if message.role in {"assistant", "tool"}:
+            return AuditIssue(
+                code="missing_opening_context",
+                stage="quality",
+                path=f"/messages/{position}",
+                detail="assistant or tool history starts before any non-empty input message",
+            )
+        if message.content.strip():
+            return None
+    return None
+
+
+def _clean_messages(messages: list[Message]) -> list[Message]:
+    end = len(messages) - 1
+    return [
+        message
+        for index, message in enumerate(messages)
+        if index in {0, end}
+        or not _assistant_without_action(message)
+        or has_reasoning(message)
+    ]
 
 
 def _descendants(children: Iterable[TrajectoryNode]) -> Iterator[TrajectoryNode]:
@@ -534,7 +582,15 @@ def enrich_trajectory(
     for call_id, child in (node.sub_agent_trajectory or {}).items():
         children[call_id] = enrich_trajectory(child, top_level=False, is_subagent=True)
 
-    check, missing_defs = check_tool_calls(node.messages, node.tools)
+    new_quality = node.is_post_compaction is not None
+    if new_quality:
+        node = node.model_copy(update={"messages": _clean_messages(node.messages)})
+    opening_issue = _opening_context_issue(node) if new_quality else None
+    check, missing_defs = check_tool_calls(
+        node.messages,
+        node.tools,
+        respect_open_tool_schemas=new_quality,
+    )
     check.hallucinated_calls = _provider_hallucination_count(node.normalization_audit)
     pairing = _pairing_issues(node.messages)
     counts = Counter(
@@ -578,10 +634,18 @@ def enrich_trajectory(
 
     spawn_calls = _spawn_call_ids(node.messages)
     subtree_complete, unkeyed_mounts = _mount_state(node, children)
-    has_final_assistant_turn = _has_final_assistant_turn(node.messages)
-    local_complete = _local_complete(node, pairing)
+    has_final_assistant_turn = _has_final_assistant_turn(
+        node.messages, require_visible=new_quality
+    )
+    local_complete = has_final_assistant_turn and not pairing and opening_issue is None
     has_sub = bool(spawn_calls or children or _has_mount_failure(node))
-    if is_subagent and top_level:
+    linked = (
+        is_subagent and top_level and node.completeness_tag == "linked_subagent_segment"
+    )
+    orphan = is_subagent and top_level and not linked
+    if linked:
+        completeness_tag = "linked_subagent_segment"
+    elif orphan:
         completeness_tag = "orphan_sub"
     elif local_complete and not has_sub:
         completeness_tag = "complete_main_no_sub"
@@ -606,6 +670,19 @@ def enrich_trajectory(
         ),
         *pairing,
     ]
+    if new_quality:
+        if opening_issue is not None:
+            audit_issues.append(opening_issue)
+        audit_issues.extend(
+            AuditIssue(
+                code="reasoning_only_assistant_turn",
+                stage="quality",
+                path=f"/messages/{index}",
+                detail="interior assistant turn has reasoning without visible text or tool calls",
+            )
+            for index, message in enumerate(node.messages[1:-1], start=1)
+            if _assistant_without_action(message) and has_reasoning(message)
+        )
     if missing_defs:
         audit_issues.append(
             AuditIssue(
@@ -640,19 +717,24 @@ def enrich_trajectory(
                 stage="quality",
                 path="/messages",
                 detail=(
-                    "trajectory does not end with an assistant message without "
-                    "tool calls"
+                    "expected a final assistant reply with visible text and no tool calls"
+                    if new_quality
+                    else "trajectory does not end with an assistant message without tool calls"
                 ),
             )
         )
-    if node.compaction_items:
+    opaque_count = sum(
+        not new_quality or not item.item.get("content")
+        for item in node.compaction_items
+    )
+    if opaque_count:
         audit_issues.append(
             AuditIssue(
                 code=OPAQUE_COMPACTION_CONTEXT,
                 stage="quality",
                 path="/compaction_items",
                 detail=(
-                    f"trajectory contains {len(node.compaction_items)} opaque "
+                    f"trajectory contains {opaque_count} opaque "
                     "Responses compaction item(s) that cannot be interpreted"
                 ),
             )
@@ -687,7 +769,7 @@ def enrich_trajectory(
                 ),
             )
         )
-    if is_subagent and top_level:
+    if orphan:
         audit_issues.append(
             AuditIssue(
                 code="orphan_subagent",
@@ -711,8 +793,11 @@ def enrich_trajectory(
         and tool_defs_tag == "complete"
         and tool_call_tag == "consistent"
         and check.hallucinated_calls == 0
-        and completeness_tag
-        in {"complete_main_no_sub", "complete_main_with_complete_sub"}
+        and (
+            completeness_tag
+            in {"complete_main_no_sub", "complete_main_with_complete_sub"}
+            or (linked and local_complete and (not has_sub or subtree_complete))
+        )
     )
     audit = NormalizationAudit(
         tag=AuditTag.PASS if acceptable else AuditTag.QUARANTINED,
@@ -738,7 +823,7 @@ def enrich_trajectory(
             is_subagent=is_subagent,
             spawn_calls=len(spawn_calls),
             mounted_subs=len(children),
-            subtree_complete=False if is_subagent else subtree_complete,
+            subtree_complete=not orphan and subtree_complete,
             unkeyed_mounts=unkeyed_mounts,
             relay_mounts=len(node.sub_agent_relay_mounts or {}),
             trailing_unanswered_call=_trailing_unanswered_call(node.messages, pairing),
@@ -760,7 +845,11 @@ def is_strict_sample(node: TrajectoryNode) -> bool:
         and node.tool_call_tag == "consistent"
         and node.tool_call_check.hallucinated_calls == 0
         and node.completeness_tag
-        in {"complete_main_no_sub", "complete_main_with_complete_sub"}
+        in {
+            "complete_main_no_sub",
+            "complete_main_with_complete_sub",
+            "linked_subagent_segment",
+        }
     )
 
 
