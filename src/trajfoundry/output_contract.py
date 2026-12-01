@@ -165,6 +165,7 @@ def _validate_message(value: object, path: str) -> None:
             "tool_calls",
             "tool_call_id",
             "name",
+            "is_error",
         },
     )
     role = _string(message["role"], f"{path}/role")
@@ -177,9 +178,12 @@ def _validate_message(value: object, path: str) -> None:
             message,
             path,
             required={"role", "content", "tool_call_id", "name"},
+            optional={"is_error"},
         )
         _string(message["tool_call_id"], f"{path}/tool_call_id")
         _string(message["name"], f"{path}/name")
+        if "is_error" in message:
+            _boolean(message["is_error"], f"{path}/is_error")
         return
     if role != "assistant":
         _fail(f"{path}/role", "has an unsupported value")
@@ -967,6 +971,8 @@ def _project_message(message: Message) -> dict[str, Any]:
     elif message.role == "tool":
         result["tool_call_id"] = message.tool_call_id
         result["name"] = message.name
+        if message.is_error is not None:
+            result["is_error"] = message.is_error
     return result
 
 

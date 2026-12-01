@@ -13,7 +13,12 @@ from ..models import AuditIssue, Severity, Snapshot
 from ..pipeline import parse_capture
 from ..sources.boyue import adapt_boyue_envelope, exclude_nontrajectory
 from ..sources.deepinfra import adapt_deepinfra_envelope
-from ..sources.sxf import adapt_sxf_envelope
+from ..sources.sxf import (
+    SXFError,
+    adapt_sxf_envelope,
+    aggregate_chat_event_archive,
+    normalize_response_body,
+)
 from ..sources.tokenplan import TokenPlanError, adapt_tokenplan_envelope
 from .records import ParsedSnapshotRow
 
@@ -90,7 +95,7 @@ def parse_payload(
             if isinstance(request_path, str):
                 endpoint = request_path.split("?", 1)[0].rstrip("/")
         exclude_nontrajectory(endpoint)
-        capture = adapt_deepinfra_envelope(capture)
+        capture = adapt_deepinfra_envelope(capture, strict_streams=True)
         source_name = "deepinfra"
     elif input_format == "boyue":
         boyue = adapt_boyue_envelope(capture)
@@ -98,6 +103,25 @@ def parse_payload(
         endpoint = capture["path"]
         source_name = "boyue"
         response_is_normalized_final = boyue.response_is_normalized_final
+
+    invalid_stream = False
+    if input_format == "freerouter":
+        status = capture.get("status_code")
+        body = capture.get("response_body")
+        if type(status) is int and 200 <= status < 300:
+            try:
+                if endpoint.endswith("/chat/completions") and isinstance(body, list):
+                    capture["response_body"] = aggregate_chat_event_archive(body)
+                elif endpoint.endswith(
+                    ("/chat/completions", "/responses")
+                ) and isinstance(body, str):
+                    capture["response_body"] = normalize_response_body(
+                        endpoint, body, strict_streams=True
+                    )
+            except SXFError:
+                # Keep the intact request available as diagnostic evidence.
+                capture["response_body"] = None
+                invalid_stream = True
 
     captured_value = capture.get("captured_at")
     if isinstance(captured_value, str):
@@ -109,7 +133,17 @@ def parse_payload(
         source_name=source_name,
         response_is_normalized_final=response_is_normalized_final,
         multimodal_file_mapping=multimodal_file_mapping,
+        spark_repairs=input_format != "sxf",
     )
+    if invalid_stream:
+        snapshot.issues.append(
+            AuditIssue(
+                code="incomplete_sse",
+                stage="parsing",
+                path="/response_body",
+                detail="the archived stream lacked a reconstructable terminal reply",
+            )
+        )
     if boyue is not None:
         for code in boyue.issues:
             snapshot.issues.append(
@@ -148,4 +182,9 @@ def parse_payload(
     )
 
 
-__all__ = ["ParsedSnapshotRow", "SnapshotUnicodeError", "TokenPlanError", "parse_payload"]
+__all__ = [
+    "ParsedSnapshotRow",
+    "SnapshotUnicodeError",
+    "TokenPlanError",
+    "parse_payload",
+]

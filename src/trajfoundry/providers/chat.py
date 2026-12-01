@@ -673,7 +673,7 @@ def _parse_history(request: Mapping[str, Any], context: _ParseContext) -> list[M
 
 
 def _parse_tools(
-    request: Mapping[str, Any], issues: list[AuditIssue]
+    request: Mapping[str, Any], issues: list[AuditIssue], *, allow_flat: bool = False
 ) -> list[ToolDefinition]:
     raw_tools = request.get("tools")
     if raw_tools is None:
@@ -707,6 +707,8 @@ def _parse_tools(
             )
             continue
         function = raw_tool.get("function")
+        if allow_flat and "function" not in raw_tool and "name" in raw_tool:
+            function = raw_tool
         if not isinstance(function, Mapping):
             _issue(
                 issues,
@@ -802,6 +804,7 @@ def _parse_response(
     *,
     status_code: int | None,
     context: _ParseContext,
+    preserve_structural_issues: bool = False,
 ) -> tuple[list[Message], str, str, bool]:
     issue_start = len(context.issues)
     decoded = _decode_response_body(body, context.issues)
@@ -856,6 +859,8 @@ def _parse_response(
         )
         return [], response_model, "capture_invalid", False
     finish_reason = choice.get("finish_reason")
+    if not isinstance(finish_reason, str):
+        finish_reason = None
     truncated = finish_reason in {"length", "content_filter"}
     if truncated:
         _issue(
@@ -908,7 +913,15 @@ def _parse_response(
         issue.severity == Severity.ERROR for issue in context.issues[issue_start:]
     )
     outcome = "capture_invalid" if has_new_errors else "success"
-    return response, response_model, outcome, not has_new_errors
+    wire_complete = not has_new_errors
+    if preserve_structural_issues:
+        wire_complete = (
+            (object_type is None or object_type == "chat.completion")
+            and len(choices) == 1
+            and raw_message.get("role") == "assistant"
+            and finish_reason in {"stop", "tool_calls"}
+        )
+    return response, response_model, outcome, wire_complete
 
 
 def parse_chat_capture(
@@ -918,6 +931,7 @@ def parse_chat_capture(
     source_sha256: str,
     response_is_normalized_final: bool = False,
     archive_without_http_status: bool = False,
+    spark_repairs: bool = False,
 ) -> Snapshot:
     """Parse one OpenAI-compatible ``/v1/chat/completions`` capture.
 
@@ -953,8 +967,9 @@ def parse_chat_capture(
         )
         request = {}
 
+    preserve_structural_issues = spark_repairs
     history = _parse_history(request, context)
-    tools = _parse_tools(request, context.issues)
+    tools = _parse_tools(request, context.issues, allow_flat=preserve_structural_issues)
 
     identity, saw_codex_metadata = _identity_metadata(capture, request, context.issues)
 
@@ -1049,6 +1064,7 @@ def parse_chat_capture(
             capture.get("response_body"),
             status_code=status,
             context=context,
+            preserve_structural_issues=preserve_structural_issues,
         )
 
     context.resolve_results()
@@ -1056,7 +1072,8 @@ def parse_chat_capture(
         issue.severity == Severity.ERROR for issue in context.issues
     ):
         outcome = "capture_invalid"
-        wire_complete = False
+        if not preserve_structural_issues:
+            wire_complete = False
 
     request_model = request.get("model")
     model = request_model if isinstance(request_model, str) else response_model

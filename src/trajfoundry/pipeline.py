@@ -270,9 +270,12 @@ def parse_capture(
     *,
     source_path: str,
     source_sha256: str,
-    source_name: Literal["freerouter", "tokenplan", "sxf", "deepinfra", "boyue"] = "freerouter",
+    source_name: Literal[
+        "freerouter", "tokenplan", "sxf", "deepinfra", "boyue"
+    ] = "freerouter",
     response_is_normalized_final: bool = False,
     multimodal_file_mapping: Sequence[MediaMapping] | None = None,
+    spark_repairs: bool = False,
 ) -> Snapshot:
     endpoint_value = capture.get("path")
     endpoint = (
@@ -284,9 +287,48 @@ def parse_capture(
         "source_path": source_path,
         "source_sha256": source_sha256,
         "archive_without_http_status": source_name == "boyue",
+        "spark_repairs": spark_repairs,
     }
     if endpoint in {"/v1/responses", "/responses"}:
-        snapshot = parse_responses_capture(capture, **arguments)
+        body = capture.get("response_body")
+        if (
+            spark_repairs
+            and source_name == "deepinfra"
+            and isinstance(body, Mapping)
+            and "choices" in body
+            and capture.get("is_stream") is not True
+        ):
+            reply = parse_chat_capture(
+                {
+                    **capture,
+                    "path": "/v1/chat/completions",
+                    "request_body": {"messages": []},
+                },
+                **arguments,
+            )
+            history = parse_responses_capture(
+                {**capture, "response_body": {"model": reply.model, "output": []}},
+                **arguments,
+            )
+            snapshot = history.model_copy(
+                update={
+                    "response": reply.response,
+                    "wire_complete": history.wire_complete and reply.wire_complete,
+                    "outcome": reply.outcome
+                    if reply.outcome != "success"
+                    else history.outcome,
+                    "issues": [
+                        *history.issues,
+                        *(
+                            i
+                            for i in reply.issues
+                            if i.path.startswith("response_body")
+                        ),
+                    ],
+                }
+            )
+        else:
+            snapshot = parse_responses_capture(capture, **arguments)
     elif endpoint in {"/v1/chat/completions", "/chat/completions"}:
         snapshot = parse_chat_capture(
             capture,
@@ -307,6 +349,26 @@ def parse_capture(
     else:
         raise UnsupportedCaptureError(f"unsupported capture endpoint: {endpoint!r}")
     updates: dict[str, Any] = {}
+    if (
+        spark_repairs
+        and snapshot.wire_complete
+        and snapshot.operation != "count_tokens"
+    ):
+        if not snapshot.response and not any(
+            item.origin == "response" for item in snapshot.compaction_items
+        ):
+            updates.update(outcome="capture_invalid", wire_complete=False)
+            snapshot.issues.append(
+                AuditIssue(
+                    code="missing_provider_reply",
+                    stage="parsing",
+                    path="/response_body",
+                    detail="capture has no reconstructable new assistant reply",
+                )
+            )
+        elif snapshot.outcome == "capture_invalid":
+            # The reply was reconstructed. Preserve structural errors on the trajectory.
+            updates["outcome"] = "success"
     masked_fields = capture.get("_masked_identity_fields")
     if isinstance(masked_fields, (list, tuple, set, frozenset)):
         issues = list(snapshot.issues)

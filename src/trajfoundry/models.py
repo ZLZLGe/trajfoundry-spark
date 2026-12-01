@@ -12,7 +12,9 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -148,9 +150,12 @@ class Message(StrictModel):
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None
+    is_error: bool | None = None
 
     @model_validator(mode="after")
     def validate_role_fields(self) -> Message:
+        if self.is_error is not None and self.role != "tool":
+            raise ValueError("only tool results can carry is_error")
         if self.role == "assistant":
             if self.reasoning_content is None:
                 raise ValueError("assistant messages require reasoning_content")
@@ -184,6 +189,14 @@ class Message(StrictModel):
         ):
             raise ValueError(f"{self.role} messages may only contain role and content")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        value = handler(self)
+        # Keep snapshots without an explicit result status the same size.
+        if self.is_error is None:
+            value.pop("is_error", None)
+        return value
 
 
 class ToolDefinition(StrictModel):
