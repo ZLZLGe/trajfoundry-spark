@@ -25,8 +25,12 @@ CHANNELS = {
 }
 
 
-def channel_config(base, channel, project_root):
+def channel_config(base, channel, project_root, *, output_version=None):
     dataset, version, shuffle, reads = CHANNELS[channel]
+    if output_version is not None:
+        if channel != "tokenplan" or output_version != "v012":
+            raise ValueError("the v012 output override requires TokenPlan")
+        version = output_version
     # argparse takes the last value of these scalar options. Inherit the base
     # cluster settings and append the routing and partition sizes for this node.
     fixed = [arg for arg in base["submit_args"] if arg != "--retain-s3-auxiliary"]
@@ -89,11 +93,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--channel", choices=CHANNELS, required=True)
     parser.add_argument("--biz-date", required=True)
+    parser.add_argument("--output-version", choices=("v012",))
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
+    if args.output_version and args.channel != "tokenplan":
+        parser.error("--output-version v012 requires --channel tokenplan")
     root = Path(__file__).resolve().parents[1]
     base = json.loads(BASE_CONFIG.read_text(encoding="utf-8"))
-    config = channel_config(base, args.channel, root)
+    config = channel_config(
+        base, args.channel, root, output_version=args.output_version
+    )
     with tempfile.TemporaryDirectory(
         prefix="trajfoundry-schedule-", dir="/tmp"
     ) as work:

@@ -105,7 +105,7 @@ def read_reports(path: Path) -> tuple[dict, dict]:
                     isinstance(value, dict)
                     and (
                         "manifest_sha256" in value
-                        or value.get("status") == "skipped_empty"
+                        or value.get("status") in ("skipped_empty", "skipped_existing")
                     )
                     and "input_files" in value
                 ):
@@ -263,8 +263,9 @@ def validate_run(args, plan: dict) -> dict:
         == 0
         and job["input_files"] == job["quarantined_records"] + job["skipped_inputs"]
     )
-    skipped_empty = bool(getattr(args, "shard_workspace", None)) and (
-        job.get("status") == "skipped_empty"
+    skip_status = job.get("status")
+    skipped_day = bool(getattr(args, "shard_workspace", None)) and (
+        skip_status in ("skipped_empty", "skipped_existing")
         and type(job.get("input_files")) is int
         and job["input_files"] == 0
         and type(job.get("trajectories")) is int
@@ -293,7 +294,7 @@ def validate_run(args, plan: dict) -> dict:
         "job_completed": job.get("output_backend") == backend
         and job.get("output_uri") == output_uri
         and (
-            skipped_empty
+            skipped_day
             or (
                 type(job.get("input_files")) is int
                 and job["input_files"] > 0
@@ -303,8 +304,13 @@ def validate_run(args, plan: dict) -> dict:
         ),
     }
     # Do not touch artifacts/credentials for the wrong or an unsuccessful run.
-    if all(checks.values()) and skipped_empty:
-        checks["empty_day_confirmed"] = True
+    if all(checks.values()) and skipped_day:
+        check = (
+            "empty_day_confirmed"
+            if skip_status == "skipped_empty"
+            else "published_day_confirmed"
+        )
+        checks[check] = True
     elif all(checks.values()):
         actual_hash = (
             file_sha256(root / "manifest.json")
@@ -314,14 +320,16 @@ def validate_run(args, plan: dict) -> dict:
         checks["manifest_hash_matches"] = job.get("manifest_sha256") == actual_hash
     else:
         checks["manifest_hash_matches"] = False
-    if all(checks.values()) and args.validation_mode == "small":
+    if all(checks.values()) and not skipped_day and args.validation_mode == "small":
         checks.update(validate_small_output(args, job))
     return {
         "passed": all(checks.values()),
         "checks": checks,
         "validation_mode": args.validation_mode,
         "artifact_validation": "confirmed_empty_input"
-        if skipped_empty
+        if skipped_day and skip_status == "skipped_empty"
+        else "confirmed_published_day"
+        if skipped_day
         else "bounded_full_output"
         if args.validation_mode == "small"
         else "manifest_hash_only",

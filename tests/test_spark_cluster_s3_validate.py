@@ -306,16 +306,23 @@ def test_validation_cannot_target_different_prefix_than_plan(completed_run):
     assert not run.client_calls
 
 
-def test_sharded_cluster_confirms_empty_without_reading_an_absent_manifest(
-    completed_run,
+@pytest.mark.parametrize(
+    "status,artifact_validation",
+    [
+        ("skipped_empty", "confirmed_empty_input"),
+        ("skipped_existing", "confirmed_published_day"),
+    ],
+)
+def test_sharded_cluster_confirms_day_skip(
+    completed_run, status, artifact_validation
 ):
     run = completed_run
     run.args.shard_workspace = "/share/test"
     del run.job["manifest_sha256"]
-    run.job.update(status="skipped_empty", input_files=0, trajectories=0)
+    run.job.update(status=status, input_files=0, trajectories=0)
     run.write_evidence()
     report = validate.validate_run(run.args, run.plan)
-    assert report["passed"] and report["artifact_validation"] == "confirmed_empty_input"
+    assert report["passed"] and report["artifact_validation"] == artifact_validation
     assert not run.client.gets
 
 

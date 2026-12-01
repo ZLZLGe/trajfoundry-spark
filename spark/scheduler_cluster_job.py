@@ -103,7 +103,10 @@ def main(argv=None):
             "trajectories": result.get("trajectories"),
             "passed": True,
         }
-        if args.shard_workspace and result.get("status") == "skipped_empty":
+        if args.shard_workspace and result.get("status") in (
+            "skipped_empty",
+            "skipped_existing",
+        ):
             if (
                 any(
                     type(result.get(k)) is not int or result[k] != 0
@@ -112,7 +115,7 @@ def main(argv=None):
                 or "manifest_sha256" in result
             ):
                 raise DriverJobError("invalid_empty_day")
-            completion["status"] = "skipped_empty"
+            completion["status"] = result["status"]
             print(
                 "TF_CLUSTER_COMPLETION " + json.dumps(completion, sort_keys=True),
                 flush=True,
