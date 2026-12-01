@@ -50,7 +50,8 @@ from .output import (
 )
 from .paths import DIAGNOSTICS_DIRECTORY
 from .prefix.job import POLICY as PREFIX_POLICY
-from .prefix.job import clean_trajectories
+from .prefix.job import business_date, clean_trajectories
+from .replay import build_verified_scope
 from .sharded_day import ShardedDay, open_day
 from .shards import FORMAT as SHARD_FORMAT
 from .shards import TARGET_BYTES
@@ -403,6 +404,8 @@ def _build_partition(
     scope_memory_bytes: int = 64 * 1024 * 1024,
     max_scope_snapshots: int = 1000,
     bounded_limits=None,
+    day: str = "",
+    verified_replay: bool = False,
 ) -> Iterator[tuple[str, Any]]:
     from .component_plan import _has_routing_evidence
 
@@ -451,14 +454,16 @@ def _build_partition(
                         )
                     yield snapshot
 
-            if spilled:
+            if verified_replay:
+                trajectories = build_verified_scope(
+                    snapshots(),
+                    day=day,
+                    in_memory=not spilled,
+                    limits=bounded_limits,
+                )
+            elif spilled:
                 from .bounded import build_scope_bounded
 
-                LOGGER.info(
-                    "Spark scope spilled to disk: buffered_records=%d buffered_bytes=%d",
-                    len(probe),
-                    probe_bytes,
-                )
                 trajectories = build_scope_bounded(snapshots(), limits=bounded_limits)
             else:
                 trajectories = build_scope(snapshots())
@@ -479,7 +484,13 @@ def _build_partition(
 
 
 def _build_sorted_partition(
-    rows, *, scope_memory_bytes, max_scope_snapshots, bounded_limits=None
+    rows,
+    *,
+    scope_memory_bytes,
+    max_scope_snapshots,
+    bounded_limits=None,
+    day="",
+    verified_replay=False,
 ):
     # Spark's external sort spills. Unlike groupByKey, no Python list of all
     # values belonging to a hot key is needed at the reduce-side boundary.
@@ -492,6 +503,8 @@ def _build_sorted_partition(
         scope_memory_bytes=scope_memory_bytes,
         max_scope_snapshots=max_scope_snapshots,
         bounded_limits=bounded_limits,
+        day=day,
+        verified_replay=verified_replay,
     )
 
 
@@ -600,6 +613,12 @@ def _publish_partition(
                     built.node,
                     built.origins,
                     max_bytes=_MAX_TRAJECTORY_BYTES,
+                    parent=built.parent,
+                    protect_from_prefix=built.protect_from_prefix,
+                    history_length=built.history_length,
+                    response_id=built.response_id,
+                    previous_response_id=built.previous_response_id,
+                    replay_protocol=built.replay_protocol,
                 )
                 if bundle_dir is None:
                     description = store.put_bytes(artifact.filename, artifact.payload)
@@ -698,7 +717,9 @@ def _config_hash(config: SparkNormalizeConfig) -> str:
         "max_prefix_shards": config.max_prefix_shards,
         "normalizer_revision": NORMALIZER_REVISION,
         "spark_conf": config.spark_conf(),
-        "spark_execution_revision": "published-prefix-dense-branches-v1",
+        "spark_execution_revision": "verified-replay-segments-v2"
+        if config.input_format != "sxf"
+        else "published-prefix-dense-branches-v1",
         "prefix_rules": PREFIX_POLICY.rules,
         "prefix_extra_information": PREFIX_POLICY.extra_information,
         "retain_s3_auxiliary": config.retain_s3_auxiliary,
@@ -1128,6 +1149,8 @@ def _run_spark_job(
             part,
             scope_memory_bytes=config.scope_memory_bytes,
             max_scope_snapshots=config.max_scope_snapshots,
+            day=business_date(config.input_uri),
+            verified_replay=config.input_format != "sxf",
             bounded_limits=BoundedBuildLimits(
                 max_routing_bytes=config.max_routing_bytes,
                 max_routing_snapshots=config.max_routing_snapshots,

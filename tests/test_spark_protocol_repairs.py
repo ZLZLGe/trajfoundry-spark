@@ -66,7 +66,10 @@ def test_freerouter_chat_archive_reconstructs_reply_without_done_and_keeps_schem
     assert "invalid_tool_schema" in {issue.code for issue in snap.issues}
 
 
-@pytest.mark.parametrize("failure", ["missing_stop", "mixed", "late_content", "gap"])
+@pytest.mark.parametrize(
+    "failure",
+    ["missing_stop", "mixed", "late_content", "gap", "missing_start", "missing_id"],
+)
 def test_freerouter_chat_archive_rejects_incomplete_or_mixed_stream(failure):
     chunks = [_chat_chunk("first", {"content": "a"}, "stop")]
     if failure == "missing_stop":
@@ -75,7 +78,11 @@ def test_freerouter_chat_archive_rejects_incomplete_or_mixed_stream(failure):
         chunks.insert(0, _chat_chunk("second", {"content": "b"}))
     elif failure == "late_content":
         chunks.append(_chat_chunk("first", {"content": "b"}))
+    if failure == "missing_id":
+        del chunks[0]["id"]
     frames = _chat_frames(chunks)
+    if failure == "missing_start":
+        frames[0]["seq"] = 2
     if failure == "gap":
         frames.append({"seq": 2, "data": "[DONE]"})
     snap = _capture("/v1/chat/completions", _chat_request(), frames)

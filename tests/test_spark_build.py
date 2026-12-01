@@ -154,7 +154,7 @@ def _duplicate_capture(
     )
 
 
-def _serial_artifacts(captures, tmp_path):
+def _serial_artifacts(captures, tmp_path, *, verify_new_fields=False):
     """Use the independent SQLite-backed builder as the lineage reference."""
     with StateStore(tmp_path / "baseline.sqlite", ephemeral=True) as state:
         for capture in captures:
@@ -162,10 +162,14 @@ def _serial_artifacts(captures, tmp_path):
         stats = PipelineStats()
         _build_trajectories(state, stats, build_workers=1)
         assert stats.skipped_inputs == 0
-        return [
-            serialize_trajectory(node, origins)
-            for _identifier, node, origins in state.iter_trajectories()
-        ]
+        artifacts = []
+        for _identifier, node, origins in state.iter_trajectories():
+            if verify_new_fields:
+                from trajfoundry.quality import enrich_trajectory
+
+                node = enrich_trajectory(node.model_copy(update={"is_post_compaction": False}))
+            artifacts.append(serialize_trajectory(node, origins))
+        return artifacts
 
 
 @pytest.mark.parametrize("quarantined", [False, True], ids=["pass", "quarantined"])

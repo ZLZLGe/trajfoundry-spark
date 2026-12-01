@@ -38,6 +38,9 @@ def _synthetic_records():
         envelope = _tokenplan_envelope(session_id=session_id)
         envelope["metadata"]["source_user_id"] = user_id
         if extended:
+            envelope["metadata"].update(
+                request_id="request-2", received_at_ms=2000, completed_at_ms=2234
+            )
             envelope["client_request"]["capture"]["body"]["messages"].extend(
                 [
                     {"role": "assistant", "content": "done"},

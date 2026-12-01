@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 
+from ..byte_plan import record_order_key
 from .projection import ASSETS, DERIVED, METADATA_PROVENANCE, PROVENANCE, Policy
 
 
@@ -27,7 +28,7 @@ def _id(value):
 def _scope(node, dataset, date):
     md = node.get("metadata") or {}
     s = _id(md.get("session_id"))
-    return (
+    core = (
         dataset,
         node.get("model", ""),
         node.get("harness", ""),
@@ -36,6 +37,19 @@ def _scope(node, dataset, date):
         "session" if s else "sessionless",
         s or date,
     )
+    if "is_post_compaction" not in node:
+        return core
+    fingerprints = sorted(
+        (issue["code"], issue["detail"])
+        for issue in (node.get("normalization_audit") or {}).get("issues", ())
+        if issue.get("stage") == "aggregation"
+        and issue.get("code")
+        in {
+            "compaction_segment",
+            "aggregation_scope",
+        }
+    )
+    return (*core, "verified_replay", *fingerprints)
 
 
 def _eligible(node, policy):
@@ -116,7 +130,14 @@ def _header(value, policy):
 
 def _guard(node, policy):
     if policy.extra_information != "preserve_all":
-        return {}
+        if "is_post_compaction" not in node:
+            return {}
+        return {
+            "instructions": node.get("instructions", ""),
+            "compaction_items": node.get("compaction_items", []),
+            "sub_agent_trajectory": node.get("sub_agent_trajectory", {}),
+            "sub_agent_relay_mounts": node.get("sub_agent_relay_mounts", {}),
+        }
     result = {
         k: v
         for k, v in node.items()
@@ -155,13 +176,18 @@ def raw_covers(short, long, short_ref, long_ref, policy: Policy):
         long, long_ref["dataset"], long_ref["date"]
     ):
         return False
+    if short_ref.get("replay_protocol", "") != long_ref.get("replay_protocol", ""):
+        return False
     if not _eligible(short, policy) or not _eligible(long, policy):
         return False
     if encoded(_guard(short, policy)) != encoded(_guard(long, policy)):
         return False
-    fields = ASSETS if policy.extra_information == "preserve_all" else {"tools"}
-    if policy.extra_information == "messages_only":
+    if "is_post_compaction" in short or policy.extra_information == "preserve_all":
+        fields = ASSETS
+    elif policy.extra_information == "messages_only":
         fields = set()
+    else:
+        fields = {"tools"}
     for field in fields:
         if Counter(map(encoded, short.get(field) or [])) - Counter(
             map(encoded, long.get(field) or [])
@@ -171,7 +197,7 @@ def raw_covers(short, long, short_ref, long_ref, policy: Policy):
     def messages(node):
         seen = False
         result = []
-        for original in node["messages"]:
+        for index, original in enumerate(node["messages"]):
             item = _message(original, policy)
             if item["role"] == "assistant" and (
                 item["content"] or item.get("tool_calls")
@@ -196,15 +222,46 @@ def raw_covers(short, long, short_ref, long_ref, policy: Policy):
                 )
             ):
                 continue
-            result.append(item)
+            result.append((index, original, item))
         return result
 
     short_messages, long_messages = messages(short), messages(long)
     if not short_messages or len(short_messages) > len(long_messages):
         return False
+    historic = long_ref.get("history_length")
+    if historic is not None:
+        smd = short.get("metadata", {})
+        lmd = long.get("metadata", {})
+        stime = record_order_key(smd.get("created_at", ""), "", "")[1]
+        ltime = record_order_key(lmd.get("created_at", ""), "", "")[1]
+        if (
+            _id(smd.get("session_id"))
+            or not (_id(smd.get("user_id")) or _id(smd.get("end_user_id")))
+            or not _id(smd.get("sessionless_chunk_id"))
+            or not _id(lmd.get("sessionless_chunk_id"))
+            or smd["sessionless_chunk_id"] == lmd["sessionless_chunk_id"]
+            or not stime
+            or not stime < ltime
+            or long_messages[len(short_messages) - 1][0] >= historic
+            or (
+                long_ref.get("previous_response_id")
+                and short_ref.get("response_id") != long_ref["previous_response_id"]
+            )
+        ):
+            return False
     bindings = {}
-    for a, b in zip(short_messages, long_messages):
+    for (_, original_a, a), (_, original_b, b) in zip(short_messages, long_messages):
         if a["role"] != b["role"]:
+            return False
+        if (
+            "is_post_compaction" in short
+            and "is_post_compaction" in long
+            and a["role"] == "assistant"
+            and any(
+                original_a.get(key) and original_a[key] != original_b.get(key)
+                for key in ("reasoning_content", "reasoning", "reasoning_details")
+            )
+        ):
             return False
         if "tool_id_alpha" in policy.rules:
             if a["role"] == "assistant":

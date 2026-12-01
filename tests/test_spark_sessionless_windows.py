@@ -231,10 +231,10 @@ def test_parsed_scope_remains_user_before_byte_planning_across_windows():
     assert set(keys) == {("user", "alice")}
 
 
-@pytest.mark.parametrize("partitions,expected_roots", [(1, 1), (3, 3)])
+@pytest.mark.parametrize("partitions,expected_chunks", [(1, 1), (3, 3)])
 def test_synthetic_spark_publish_keeps_byte_chunks_distinct_in_memory_and_disk(
     partitions,
-    expected_roots,
+    expected_chunks,
     local_spark,  # noqa: F811
     tmp_path,
 ):
@@ -265,9 +265,9 @@ def test_synthetic_spark_publish_keeps_byte_chunks_distinct_in_memory_and_disk(
             source_reader=partial(synthetic_reader, records=records),
             client_factory=_forbidden_s3_client,
         )
-        assert result["trajectories"] == expected_roots
+        assert result["trajectories"] == len(records)
         assert result["performance"]["largest_scope_records"] == 5
-        assert result["performance"]["sessionless_chunks"] == expected_roots
+        assert result["performance"]["sessionless_chunks"] == expected_chunks
         assert result["performance"]["largest_chunk_records"] == (
             5 if partitions == 1 else 2
         )
@@ -281,7 +281,12 @@ def test_synthetic_spark_publish_keeps_byte_chunks_distinct_in_memory_and_disk(
             json.loads(line)
             for line in (output / "lineage.jsonl").read_bytes().splitlines()
         ]
-        assert len({item["trajectory_id"] for item in lineage}) == expected_roots
-        assert sum(item["origin_count"] for item in lineage) == 5
-        assert len(list(output.glob("no_session_id_*.jsonl"))) == expected_roots
+        assert len({item["trajectory_id"] for item in lineage}) == len(records)
+        assert all(item["origin_count"] == 1 for item in lineage)
+        assert {item["origins"][0]["source_ref"] for item in lineage} == {
+            path for path, _ in records
+        }
+        projected = [json.loads(path.read_bytes()) for path in output.glob("no_session_id_*.jsonl")]
+        assert len(projected) == len(records)
+        assert len({node["metadata"]["sessionless_chunk_id"] for node in projected}) == expected_chunks
     assert files[0] == files[1]

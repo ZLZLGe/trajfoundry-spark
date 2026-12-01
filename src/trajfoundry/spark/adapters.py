@@ -20,6 +20,7 @@ from ..sources.sxf import (
     normalize_response_body,
 )
 from ..sources.tokenplan import TokenPlanError, adapt_tokenplan_envelope
+from .evidence import read_replay_evidence
 from .records import ParsedSnapshotRow
 
 InputFormat = Literal["freerouter", "tokenplan", "sxf", "deepinfra", "boyue"]
@@ -65,6 +66,7 @@ def parse_payload(
 
     digest = hashlib.sha256(payload).hexdigest()
     capture = decode_capture(payload, input_format=input_format)
+    archive = capture
     endpoint_value = capture.get("path")
     endpoint = (
         endpoint_value.split("?", 1)[0].rstrip("/")
@@ -106,6 +108,7 @@ def parse_payload(
 
     invalid_stream = False
     if input_format == "freerouter":
+        capture = dict(capture)
         status = capture.get("status_code")
         body = capture.get("response_body")
         if type(status) is int and 200 <= status < 300:
@@ -167,6 +170,8 @@ def parse_payload(
                     detail="archive does not preserve a complete provider response",
                 )
             )
+    if input_format != "sxf":
+        snapshot.replay_evidence = read_replay_evidence(archive, capture, snapshot)
     scope_kind, scope_id = _scope_fields(snapshot)
     return ParsedSnapshotRow(
         source_ref=source_ref,

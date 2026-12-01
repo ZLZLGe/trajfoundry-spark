@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -304,6 +305,12 @@ class Completeness(StrictModel):
     no_final_assistant_turn: bool = False
 
 
+class ParentTrajectoryReference(StrictModel):
+    trajectory_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    path: list[str]
+    spawn_call_id: str = Field(min_length=1)
+
+
 class TrajectoryNode(StrictModel):
     messages: list[Message]
     # Older output rows omit this flag and use the original quality rules.
@@ -351,6 +358,25 @@ class TrajectoryNode(StrictModel):
     normalization_audit: NormalizationAudit | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CompactionEvidence:
+    kind: str = ""
+    context_hash: str = ""
+    window: str = ""
+    summary_request: bool = False
+
+
+class CaptureReplayEvidence(StrictModel):
+    response_id: str = ""
+    previous_response_id: str = ""
+    owner: str = ""
+    claude_agent_id: str = ""
+    compaction: CompactionEvidence = Field(default_factory=CompactionEvidence)
+    segment: str = ""
+    unresolved_compaction: bool = False
+    archive_body_sha256: str = ""
+
+
 class Snapshot(StrictModel):
     source_path: str
     source_sha256: str
@@ -386,6 +412,15 @@ class Snapshot(StrictModel):
     termination: str = ""
     wire_complete: bool = False
     issues: list[AuditIssue] = Field(default_factory=list)
+
+    replay_evidence: CaptureReplayEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        value = handler(self)
+        if self.replay_evidence is None:
+            value.pop("replay_evidence", None)
+        return value
 
     @field_validator("session_id", mode="before")
     @classmethod

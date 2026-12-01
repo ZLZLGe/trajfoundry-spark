@@ -258,6 +258,8 @@ def aggregate_chat_event_archive(frames: list[Any]) -> dict[str, Any]:
         if not isinstance(frame, Mapping) or type(frame.get("seq")) is not int:
             raise SXFError("Chat Completions archive requires sequenced frames")
         seq = frame["seq"]
+        if last_seq is None and seq not in (0, 1):
+            raise SXFError("Chat Completions archive is missing its initial frame")
         if last_seq is not None and seq != last_seq + 1:
             raise SXFError("Chat Completions archive frame sequence is not contiguous")
         last_seq = seq
@@ -271,6 +273,10 @@ def aggregate_chat_event_archive(frames: list[Any]) -> dict[str, Any]:
             data = _json_loads(data, path="response_body frame data")
         if not isinstance(data, Mapping):
             raise SXFError("Chat Completions archive frame data must be an object")
+        if data.get("choices"):
+            identifier = data.get("id")
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise SXFError("Chat Completions archive chunk has no completion ID")
         events.append(data)
     return _aggregate_chat_events(events, strict=True)
 

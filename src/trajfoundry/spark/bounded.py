@@ -17,7 +17,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
@@ -28,7 +28,7 @@ from typing import Any
 import zstandard
 from pydantic import TypeAdapter
 
-from ..canonical import trajectory_id
+from ..canonical import canonical_json, trajectory_id
 from ..identity import aggregation_scope, normalize_session_id
 from ..models import (
     AuditIssue,
@@ -49,6 +49,7 @@ from ..pipeline import (
     _minimal_evidence,
     _ReplayReasoning,
     _response_reasoning,
+    _ResponseReasoning,
     _routing_snapshot,
     _snapshot_order_key,
     _source_file_and_line,
@@ -75,7 +76,7 @@ _STABLE = "captured_at,turn_id,request_id,source_path,source_sha256"
 _PREFIX_RUN_BYTES = 64 * _MIB
 _PREFIX_MERGE_FANIN = 64
 _PREFIX_INSERT_BATCH = 20_000
-_ContributorProjection = tuple[Snapshot, list[tuple[int, str]]]
+_ContributorProjection = tuple[Snapshot, list[_ResponseReasoning]]
 _CONTRIBUTOR_CODEC = TypeAdapter(_ContributorProjection)
 
 
@@ -233,10 +234,13 @@ class _ContributorLeafSummary:
 
 
 def _trajectory_from_leaf(
-    leaf: Snapshot, contributors: Iterable[_ContributorProjection]
+    leaf: Snapshot,
+    contributors: Iterable[_ContributorProjection],
+    *,
+    preserve_thinking_blocks: bool = False,
 ) -> TrajectoryNode:
     summary = _ContributorLeafSummary(leaf)
-    replay = _ReplayReasoning(leaf)
+    replay = _ReplayReasoning(leaf, preserve_thinking_blocks=preserve_thinking_blocks)
     session_id = normalize_session_id(leaf.session_id)
 
     def observed_contributors() -> Iterator[Snapshot]:
@@ -337,9 +341,19 @@ def _trajectory_from_leaf(
 
 
 class _DiskScope:
-    def __init__(self, database: Path, limits: BoundedBuildLimits):
+    preserve_thinking_blocks = False
+
+    def __init__(
+        self,
+        database: Path,
+        limits: BoundedBuildLimits,
+        *,
+        context_key=None,
+        in_memory: bool = False,
+    ):
         self.limits = limits
-        self.db = sqlite3.connect(database)
+        self.context_key = context_key
+        self.db = sqlite3.connect(":memory:" if in_memory else database)
         self.prefix_runs = database.with_name(database.stem + "-prefix-runs")
         self.prefix_runs.mkdir(parents=True, exist_ok=True)
         self.compressor = zstandard.ZstdCompressor(level=1)
@@ -457,10 +471,14 @@ class _DiskScope:
             payload, size = self.encode(item)
             _Budget(self.limits.max_snapshot_bytes, "snapshot").add(size)
             projection = item.model_copy(update={"history": [], "response": []})
-            # Prefix membership already proves message alignment. Keep the
-            # reply positions/text alongside metadata, without duplicating history.
+            # Keep original reply evidence alongside metadata without duplicating history.
             encoded = _CONTRIBUTOR_CODEC.dump_json(
-                (projection, _response_reasoning(item))
+                (
+                    projection,
+                    _response_reasoning(
+                        item, preserve_thinking_blocks=self.preserve_thinking_blocks
+                    ),
+                )
             )
             metadata, metadata_size = self.compressor.compress(encoded), len(encoded)
             del encoded
@@ -516,7 +534,7 @@ class _DiskScope:
                 self.db.commit()
             progress.tick(count)
         self.db.commit()
-        if (
+        if self.context_key is None and (
             len(
                 self.db.execute(
                     "SELECT DISTINCT aggregation_scope FROM captures LIMIT 2"
@@ -533,10 +551,15 @@ class _DiskScope:
             "CREATE INDEX captures_thread ON captures(thread_id,session_id)"
         )
 
+    def _compatibility_key(self, item: Snapshot):
+        compatibility = _compatibility(item)
+        if self.context_key is not None:
+            compatibility = (compatibility[0], self.context_key(item.source_path))
+        return compatibility
+
     def scope_root(self, item: Snapshot) -> int:
-        # Keys are serialized, never unpickled. Compatibility contains only
-        # immutable tuples, strings and the exact compaction signature bytes.
-        key = pickle.dumps(_compatibility(item), protocol=5)
+        # Keys are serialized, never unpickled.
+        key = pickle.dumps(self._compatibility_key(item), protocol=5)
         cached = self.scopes.get(key)
         if cached is not None:
             return cached
@@ -578,7 +601,9 @@ class _DiskScope:
         self.nodes.put(key, (node, was_covered), len(token) + len(digest))
         return node
 
-    def _prefix_records(self) -> Iterator[tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str]]:
+    def _prefix_records(
+        self,
+    ) -> Iterator[tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str]]:
         """Yield compact sortable transcript records.
 
         The old implementation looked up every token edge in SQLite.  That
@@ -604,7 +629,7 @@ class _DiskScope:
             # compaction signature.  Compaction is part of the exact
             # build_scope scope even though it is not visible in the
             # published identity.
-            compatibility = _compatibility(item)
+            compatibility = self._compatibility_key(item)
             scope_key = pickle.dumps(compatibility, protocol=5)
             tokens = tuple(
                 message_prefix_token(message)
@@ -616,7 +641,7 @@ class _DiskScope:
 
     @staticmethod
     def _prefix_sort_key(
-        record: tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str]
+        record: tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str],
     ) -> tuple[bytes, tuple[bytes, ...], tuple[str, ...]]:
         return record[0], record[1], record[3]
 
@@ -633,7 +658,9 @@ class _DiskScope:
         return path
 
     @staticmethod
-    def _read_prefix_run(path: Path) -> Iterator[tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str]]:
+    def _read_prefix_run(
+        path: Path,
+    ) -> Iterator[tuple[bytes, tuple[bytes, ...], int, tuple[str, ...], str]]:
         with path.open("rb") as handle:
             while True:
                 try:
@@ -643,7 +670,9 @@ class _DiskScope:
 
     def _merge_prefix_run_group(self, paths: list[Path], destination: Path) -> None:
         streams = [self._read_prefix_run(path) for path in paths]
-        heap: list[tuple[tuple[bytes, tuple[bytes, ...], tuple[str, ...]], int, Any]] = []
+        heap: list[
+            tuple[tuple[bytes, tuple[bytes, ...], tuple[str, ...]], int, Any]
+        ] = []
         for index, stream in enumerate(streams):
             try:
                 record = next(stream)
@@ -693,7 +722,9 @@ class _DiskScope:
             merged: list[Path] = []
             for offset in range(0, len(runs), _PREFIX_MERGE_FANIN):
                 group = runs[offset : offset + _PREFIX_MERGE_FANIN]
-                destination = self.prefix_runs / f"merge-{pass_number:04d}-{offset:08d}.pkl"
+                destination = (
+                    self.prefix_runs / f"merge-{pass_number:04d}-{offset:08d}.pkl"
+                )
                 self._merge_prefix_run_group(group, destination)
                 merged.append(destination)
                 for path in group:
@@ -702,7 +733,9 @@ class _DiskScope:
             pass_number += 1
 
         streams = [self._read_prefix_run(path) for path in runs]
-        heap: list[tuple[tuple[bytes, tuple[bytes, ...], tuple[str, ...]], int, Any]] = []
+        heap: list[
+            tuple[tuple[bytes, tuple[bytes, ...], tuple[str, ...]], int, Any]
+        ] = []
         for index, stream in enumerate(streams):
             try:
                 record = next(stream)
@@ -743,7 +776,6 @@ class _DiskScope:
         root_covered = False
         stack: list[list[Any]] = []
         previous_tokens: tuple[bytes, ...] = ()
-        processed = 0
 
         def flush_nodes() -> None:
             if pending_nodes:
@@ -782,8 +814,9 @@ class _DiskScope:
                 pending_covered.append((root,))
                 root_covered = False
 
-        for scope_key, tokens, history_length, _stable, path in self._sorted_prefix_records():
-            processed += 1
+        for processed, (scope_key, tokens, history_length, _stable, path) in enumerate(
+            self._sorted_prefix_records(), 1
+        ):
             if scope_key != current_scope:
                 close_stack()
                 flush_nodes()
@@ -871,38 +904,69 @@ class _DiskScope:
         # UNION in the recursive CTE deduplicates shared ancestors. Never
         # persist the potentially quadratic leaf x contributor relationship.
         return self.db.execute(
-            "WITH RECURSIVE members(path) AS (" + members + "), "
-            "ancestors(id) AS ("
-            "SELECT prefix_end FROM captures JOIN members ON source_path=path "
-            "WHERE prefix_end IS NOT NULL UNION "
-            "SELECT parent FROM nodes JOIN ancestors ON nodes.id=ancestors.id "
-            "WHERE parent IS NOT NULL) "
-            "SELECT source_path FROM captures WHERE endpoint IN (SELECT id FROM ancestors) "
-            "UNION SELECT path FROM members ORDER BY source_path",
+            "WITH RECURSIVE members(path) AS ("
+            + members
+            + "), "
+            + self._contribution_ctes()
+            + "SELECT path FROM paths ORDER BY path",
             parameters,
         )
 
     def contributors(self, paths, budget: _Budget) -> Iterator[_ContributorProjection]:
         for (path,) in paths:
-            yield _CONTRIBUTOR_CODEC.validate_json(
-                self._capture_bytes(path, budget, metadata=True)
-            )
+            yield self._contributor(path, budget)
+
+    def _contributor(self, path: str, budget: _Budget) -> _ContributorProjection:
+        return _CONTRIBUTOR_CODEC.validate_json(
+            self._capture_bytes(path, budget, metadata=True)
+        )
+
+    def _leaf_contributors(self, leaf, budget, *, flat_key=None):
+        paths = (
+            self.paths(source_path=leaf.source_path)
+            if flat_key is None
+            else self.paths(flat_key=flat_key)
+        )
+        return self.contributors(paths, budget)
+
+    def _leaf_sources(self):
+        return self.db.execute(
+            "SELECT source_path FROM captures JOIN nodes ON endpoint=nodes.id "
+            f"WHERE covered=0 ORDER BY {_STABLE}"
+        )
+
+    def _prepare_node(self, node: TrajectoryNode, leaf: Snapshot) -> TrajectoryNode:
+        return node
+
+    def _contribution_ctes(self) -> str:
+        return (
+            "ancestors(id) AS (SELECT prefix_end FROM captures JOIN members ON source_path=path "
+            "WHERE prefix_end IS NOT NULL UNION SELECT parent FROM nodes JOIN ancestors "
+            "ON nodes.id=ancestors.id WHERE parent IS NOT NULL), "
+            "paths(path) AS (SELECT source_path FROM captures WHERE endpoint IN (SELECT id FROM ancestors) "
+            "UNION SELECT path FROM members) "
+        )
+
+    def _flat_key(self, leaf, candidate):
+        key = _flat_semantic_key(leaf, candidate)
+        if self.context_key is not None:
+            key = sha256(
+                canonical_json([key, self.context_key(leaf.source_path)])
+            ).hexdigest()
+        return key
 
     def flatten(self) -> None:
         progress = _Progress("flat-dedup")
-        for count, (path,) in enumerate(
-            self.db.execute(
-                "SELECT source_path FROM captures JOIN nodes ON endpoint=nodes.id "
-                f"WHERE covered=0 ORDER BY {_STABLE}"
-            ),
-            1,
-        ):
+        for count, (path,) in enumerate(self._leaf_sources(), 1):
             budget = _Budget(self.limits.max_root_bytes, "flat root")
             leaf = self.snapshot(path, budget)
             candidate = _trajectory_from_leaf(
-                leaf, self.contributors(self.paths(source_path=path), budget)
+                leaf,
+                self._leaf_contributors(leaf, budget),
+                preserve_thinking_blocks=self.preserve_thinking_blocks,
             )
-            key = _flat_semantic_key(leaf, candidate)
+            candidate = self._prepare_node(candidate, leaf)
+            key = self._flat_key(leaf, candidate)
             routing, routing_size = self.encode(_routing_snapshot(leaf))
             # Stable source iteration makes the first representative exactly
             # the minimum _snapshot_order_key, as in build_scope.
@@ -930,7 +994,9 @@ class _DiskScope:
             progress.tick(count)
         self.db.commit()
 
-    def plan(self) -> None:
+    def plan(
+        self, *, routing_namespace=None, child_context=None, parent_match=None
+    ) -> None:
         has_routing = self.db.execute(
             "SELECT 1 FROM captures WHERE has_routing=1 LIMIT 1"
         ).fetchone()
@@ -961,68 +1027,89 @@ class _DiskScope:
         _Budget(self.limits.max_routing_bytes, "routing plan").add(
             counts[1] + counts[0] * 512
         )
-        routing = []
+        groups = defaultdict(list)
+        evidence_groups = defaultdict(list)
         by_path = {}
         for key, path, payload in self.db.execute(
             "SELECT flat_key,source_path,routing FROM flats ORDER BY flat_key"
         ):
-            routing.append(
-                Snapshot.model_validate_json(self.decompressor.decompress(payload))
+            snapshot = Snapshot.model_validate_json(
+                self.decompressor.decompress(payload)
             )
+            namespace = routing_namespace(snapshot) if routing_namespace else ()
+            groups[namespace].append(snapshot)
             by_path[path] = key
-        evidence = [
-            Snapshot.model_validate_json(self.decompressor.decompress(payload))
-            for (payload,) in self.db.execute(
-                f"SELECT evidence FROM captures WHERE evidence IS NOT NULL ORDER BY {_STABLE}"
-            )
-        ]
-        try:
-            plan = plan_subagent_mounts(
-                routing,
-                all_snapshots=evidence,
-                diagnostic_target_max_bytes=self.limits.max_routing_bytes,
-                diagnostic_max_bytes=self.limits.max_routing_bytes,
-            )
-        except SubagentPlanLimitError as error:
-            raise BoundedBuildLimitError(str(error)) from error
-        for index, item in enumerate(plan.leaves):
-            self.db.execute(
-                "INSERT INTO plan VALUES(?,?,?,NULL,0)",
-                (index, by_path[item.source_path], item.source_path),
-            )
-        for order, (index, orphan) in enumerate(
-            chain(
-                ((index, False) for index in plan.main_root_indices),
-                ((index, True) for index in plan.orphan_indices),
-            )
+        for (payload,) in self.db.execute(
+            f"SELECT evidence FROM captures WHERE evidence IS NOT NULL ORDER BY {_STABLE}"
         ):
-            self.db.execute(
-                "UPDATE plan SET root_order=?,orphan=? WHERE idx=?",
-                (order, int(orphan), index),
+            snapshot = Snapshot.model_validate_json(
+                self.decompressor.decompress(payload)
             )
-        for edge in plan.edges:
-            self.db.execute(
-                "INSERT INTO edges VALUES(?,?,?,?)",
-                (
-                    edge.parent_index,
-                    edge.child_index,
-                    edge.spawn_call_id,
-                    edge.relay_id,
+            namespace = routing_namespace(snapshot) if routing_namespace else ()
+            evidence_groups[namespace].append(snapshot)
+        graph_budget = _Budget(
+            self.limits.max_routing_bytes, "derived routing diagnostics"
+        )
+        offset = 0
+        for namespace, routing in sorted(groups.items()):
+            try:
+                plan = plan_subagent_mounts(
+                    routing,
+                    all_snapshots=evidence_groups.get(namespace, ()),
+                    diagnostic_target_max_bytes=self.limits.max_routing_bytes,
+                    diagnostic_max_bytes=self.limits.max_routing_bytes,
+                    child_context=child_context,
+                    parent_match=parent_match,
+                )
+            except SubagentPlanLimitError as error:
+                raise BoundedBuildLimitError(str(error)) from error
+            for index, item in enumerate(plan.leaves, start=offset):
+                self.db.execute(
+                    "INSERT INTO plan VALUES(?,?,?,NULL,0)",
+                    (index, by_path[item.source_path], item.source_path),
+                )
+            for order, (index, orphan) in enumerate(
+                chain(
+                    ((index, False) for index in plan.main_root_indices),
+                    ((index, True) for index in plan.orphan_indices),
                 ),
-            )
-        self.store_graph_diagnostics(plan)
+                start=offset,
+            ):
+                self.db.execute(
+                    "UPDATE plan SET root_order=?,orphan=? WHERE idx=?",
+                    (order, int(orphan), index + offset),
+                )
+            for edge in plan.edges:
+                self.db.execute(
+                    "INSERT INTO edges VALUES(?,?,?,?)",
+                    (
+                        edge.parent_index + offset,
+                        edge.child_index + offset,
+                        edge.spawn_call_id,
+                        edge.relay_id,
+                    ),
+                )
+            self.store_graph_diagnostics(plan, offset=offset, budget=graph_budget)
+            offset += len(plan.leaves)
         self.db.commit()
 
-    def store_graph_diagnostics(self, plan) -> None:
+    def store_graph_diagnostics(
+        self, plan, *, offset: int = 0, budget: _Budget | None = None
+    ) -> None:
         """Store target relations, never D x L Python AuditIssue objects.
 
         Thread-conflict/cycle diagnostics share their target tuple in the
         planner. Reuse that relation in SQLite too: N diagnostics over L leaves
         require N + L rows, not N * L copied issue payloads or target rows.
         """
-        budget = _Budget(self.limits.max_routing_bytes, "derived routing diagnostics")
+        if budget is None:
+            budget = _Budget(
+                self.limits.max_routing_bytes, "derived routing diagnostics"
+            )
         shared_sets: dict[tuple[Any, ...], int] = {}
-        next_set = 0
+        (next_set,) = self.db.execute(
+            "SELECT COALESCE(MAX(target_set), -1)+1 FROM graph_links"
+        ).fetchone()
         progress = _Progress("routing-diagnostics")
 
         def target_set(key, targets) -> int:
@@ -1040,7 +1127,8 @@ class _DiskScope:
                 # diagnostics cannot silently consume unbounded scratch space.
                 budget.add(32)
                 self.db.execute(
-                    "INSERT OR IGNORE INTO graph_targets VALUES(?,?)", (number, index)
+                    "INSERT OR IGNORE INTO graph_targets VALUES(?,?)",
+                    (number, index + offset),
                 )
             return number
 
@@ -1074,15 +1162,24 @@ class _DiskScope:
                 # Use SQL to restrict thread/session candidates. The existing
                 # predicate remains authoritative for call/turn/signature
                 # matching, including missing-parent and legacy wildcard rules.
-                query = "SELECT idx FROM plan JOIN captures USING(source_path) WHERE thread_id=?"
-                params = [diagnostic.parent_thread_id]
+                query = (
+                    "SELECT idx FROM plan JOIN captures USING(source_path) "
+                    "WHERE thread_id=? AND idx>=? AND idx<?"
+                )
+                params = [
+                    diagnostic.parent_thread_id,
+                    offset,
+                    offset + len(plan.leaves),
+                ]
                 if diagnostic.session_id:
                     query += " AND session_id=?"
                     params.append(diagnostic.session_id)
                 targets = (
-                    index
+                    index - offset
                     for (index,) in self.db.execute(query, params)
-                    if diagnostic_applies_to_snapshot(diagnostic, plan.leaves[index])
+                    if diagnostic_applies_to_snapshot(
+                        diagnostic, plan.leaves[index - offset]
+                    )
                 )
                 groups.append(
                     target_set(
@@ -1127,22 +1224,32 @@ class _DiskScope:
             for (payload,) in self.db.execute(query, (key, index))
         ]
 
+    def materialize_leaf(self, key, path, budget):
+        leaf = self.snapshot(path, budget)
+        node = _trajectory_from_leaf(
+            leaf,
+            self._leaf_contributors(leaf, budget, flat_key=key),
+            preserve_thinking_blocks=self.preserve_thinking_blocks,
+        )
+        return self._prepare_node(node, leaf), leaf
+
+    def materialize_local(self, index, budget):
+        key, path = self.db.execute(
+            "SELECT flat_key,source_path FROM plan WHERE idx=?", (index,)
+        ).fetchone()
+        node, leaf = self.materialize_leaf(key, path, budget)
+        issues = self.materialization_issues(key, index, budget)
+        node.normalization_audit = _initial_audit(
+            _merged_issues(node.normalization_audit.issues, issues)
+        )
+        return node, leaf
+
     def materialize(
         self, index: int, budget: _Budget, depth: int = 0
     ) -> tuple[TrajectoryNode, Snapshot]:
         if depth > 128:
             raise BoundedBuildLimitError("bounded Spark subagent depth exceeds 128")
-        key, path = self.db.execute(
-            "SELECT flat_key,source_path FROM plan WHERE idx=?", (index,)
-        ).fetchone()
-        leaf = self.snapshot(path, budget)
-        node = _trajectory_from_leaf(
-            leaf, self.contributors(self.paths(flat_key=key), budget)
-        )
-        issues = self.materialization_issues(key, index, budget)
-        node.normalization_audit = _initial_audit(
-            _merged_issues(node.normalization_audit.issues, issues)
-        )
+        node, leaf = self.materialize_local(index, budget)
         children, relays = {}, {}
         for child_index, call_id, relay_id in self.db.execute(
             "SELECT child,call_id,relay_id FROM edges WHERE parent=? ORDER BY call_id,child",
@@ -1158,6 +1265,21 @@ class _DiskScope:
         node.sub_agent_relay_mounts = relays or None
         return node, leaf
 
+    def _prepare_root(
+        self, index: int, node: TrajectoryNode, orphan: bool
+    ) -> TrajectoryNode:
+        return enrich_trajectory(node, top_level=True, is_subagent=orphan)
+
+    def _output_identity(
+        self, index: int, node: TrajectoryNode, representative: Snapshot
+    ) -> str:
+        return trajectory_id(node)
+
+    def _built_trajectory(
+        self, identifier: str, node: TrajectoryNode, origins
+    ) -> BuiltTrajectory:
+        return BuiltTrajectory(node=node, origins=origins)
+
     def store_roots(self) -> None:
         progress = _Progress("materialize")
         for count, (index, orphan) in enumerate(
@@ -1172,9 +1294,9 @@ class _DiskScope:
             if orphan:
                 node.sub_agent_trajectory = None
                 node.sub_agent_relay_mounts = None
-            node = enrich_trajectory(node, top_level=True, is_subagent=bool(orphan))
+            node = self._prepare_root(index, node, bool(orphan))
+            identifier = self._output_identity(index, node, representative)
             audit = node.normalization_audit or _initial_audit([])
-            identifier = trajectory_id(node)
             representative_key = (
                 {"pass": 0, "quarantined": 1, "excluded": 2}.get(audit.tag.value, 9),
                 f"{representative.captured_at}\x1f{representative.source_path}\x1f{representative.source_sha256}",
@@ -1210,12 +1332,8 @@ class _DiskScope:
                 "SELECT child FROM edges JOIN descendants ON parent=descendants.idx), "
                 "members(path) AS (SELECT flat_members.source_path FROM flat_members "
                 "JOIN plan USING(flat_key) JOIN descendants USING(idx)), "
-                "ancestors(id) AS (SELECT prefix_end FROM captures JOIN members ON source_path=path "
-                "WHERE prefix_end IS NOT NULL UNION SELECT parent FROM nodes JOIN ancestors "
-                "ON nodes.id=ancestors.id WHERE parent IS NOT NULL), "
-                "paths(path) AS (SELECT source_path FROM captures WHERE endpoint IN (SELECT id FROM ancestors) "
-                "UNION SELECT path FROM members) "
-                "INSERT OR IGNORE INTO origins SELECT ?,captures.source_path,captured_at,source_sha256,?,? "
+                + self._contribution_ctes()
+                + "INSERT OR IGNORE INTO origins SELECT ?,captures.source_path,captured_at,source_sha256,?,? "
                 "FROM captures JOIN paths ON captures.source_path=paths.path",
                 (
                     index,
@@ -1271,7 +1389,7 @@ class _DiskScope:
                     (identifier,),
                 )
             )
-            yield BuiltTrajectory(node=node, origins=origins)
+            yield self._built_trajectory(identifier, node, origins)
 
 
 def build_scope_bounded(

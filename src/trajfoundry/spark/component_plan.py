@@ -18,6 +18,7 @@ from ..identity import normalize_session_id
 from ..models import Message, Snapshot
 from ..pipeline import _eligible
 from ..tool_names import is_spawn_tool_name
+from .prefix.projection import Policy, normalize_header
 
 MAX_PREFIX_MESSAGES = 4
 # Large no-session users often share a generic system/user preamble.  A
@@ -28,13 +29,14 @@ MAX_PREFIX_MESSAGES = 4
 ADAPTIVE_PREFIX_MESSAGES = 32
 ADAPTIVE_COMPONENT_THRESHOLD = 4_096
 WHOLE_SCOPE_COMPONENT = "whole"
+_COMPONENT_POLICY = Policy()
 
 
 @dataclass(frozen=True, slots=True)
 class ScopeComponentSummary:
     """A mergeable O(1) summary; it never retains messages or source paths.
 
-    ``min_length`` counts full messages of eligible captures only.  Empty
+    ``min_length`` counts comparison messages of eligible captures only.  Empty
     captures force zero and consequently disable splitting.  ``unsafe`` is
     monotonic: one capture with routing evidence disables the whole scope.
     """
@@ -46,6 +48,21 @@ class ScopeComponentSummary:
 
 def _messages(snapshot: Snapshot) -> Iterable[Message]:
     return chain(snapshot.history, snapshot.response)
+
+
+def _component_tokens(snapshot: Snapshot) -> Iterable[tuple[str, str]]:
+    for message in _messages(snapshot):
+        role, content = message.role, message.content
+        if snapshot.source_name != "sxf":
+            if role in {"system", "developer"}:
+                content = normalize_header(content, _COMPONENT_POLICY, set())
+            elif role == "assistant":
+                content = content.rstrip(" \t\r\n")
+                # A replay can omit an empty envelope or omit the reasoning
+                # that keeps it visible to the verified comparison.
+                if not content and not message.tool_calls:
+                    continue
+        yield role, content
 
 
 def _has_routing_evidence(snapshot: Snapshot) -> bool:
@@ -72,14 +89,23 @@ def summarize_snapshot(snapshot: Snapshot) -> ScopeComponentSummary:
     return ScopeComponentSummary(
         count=1,
         min_length=(
-            len(snapshot.history) + len(snapshot.response)
+            sum(1 for _ in _component_tokens(snapshot))
             if _eligible(snapshot)
             else None
         ),
         # Real sessions require scope-wide branch numbering after canonical
         # deduplication.  Preserve the complete scope for that existing path.
         unsafe=bool(normalize_session_id(snapshot.session_id))
-        or _has_routing_evidence(snapshot),
+        or _has_routing_evidence(snapshot)
+        or bool(
+            snapshot.replay_evidence
+            and (
+                snapshot.replay_evidence.previous_response_id
+                or snapshot.replay_evidence.claude_agent_id
+                or snapshot.replay_evidence.compaction.context_hash
+                or snapshot.replay_evidence.compaction.window
+            )
+        ),
     )
 
 
@@ -105,11 +131,9 @@ def component_key(snapshot: Snapshot, summary: ScopeComponentSummary) -> str:
     scopes, or min(32, the shortest eligible full transcript) once a large
     safe scope crosses the adaptive threshold.  Exact prefix
     contributors and their leaves necessarily share their first K messages.
-    Use only role/content here: those fields are preserved both by exact
-    prefix matching and by published canonical identity.  In particular,
-    ignoring reasoning and tool-call details is deliberately conservative:
-    ``tool_calls=None`` and ``[]`` may differ in the prefix trie but have the
-    same published projection.  Extra coalescing costs parallelism, not data.
+    Use role and content with the same comparison cleanups as the replay scan.
+    Ignoring reasoning and tool-call details keeps both exact and cleaned
+    prefix witnesses together when planning workers.
 
     Without routing evidence, materialization cannot join separate message
     prefixes.  Missing-session branch ids are always zero, and any roots that
@@ -141,11 +165,12 @@ def component_key(snapshot: Snapshot, summary: ScopeComponentSummary) -> str:
         else MAX_PREFIX_MESSAGES
     )
     prefix_length = min(component_limit, summary.min_length)
-    if len(snapshot.history) + len(snapshot.response) < prefix_length:
+    messages = list(islice(_component_tokens(snapshot), prefix_length))
+    if len(messages) != prefix_length:
         raise ValueError("component summary does not cover this eligible capture")
     digest = sha256(b"trajfoundry-prefix-component-v1\0")
-    for message in islice(_messages(snapshot), prefix_length):
-        token = canonical_json([message.role, message.content])
+    for message in messages:
+        token = canonical_json(message)
         digest.update(len(token).to_bytes(8, "big"))
         digest.update(token)
     return f"p{prefix_length}:{digest.hexdigest()}"

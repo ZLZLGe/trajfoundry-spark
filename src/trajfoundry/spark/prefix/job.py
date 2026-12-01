@@ -63,7 +63,20 @@ def _family_partition(key):
 
 def _record(artifact, dataset, day):
     node = loads(artifact.payload)
-    projection = project(node, dataset, day, POLICY)
+    projection = project(
+        node,
+        dataset,
+        day,
+        POLICY,
+        history_length=artifact.history_length,
+        response_id=artifact.response_id,
+        previous_response_id=artifact.previous_response_id,
+        replay_protocol=artifact.replay_protocol,
+    )
+    if artifact.protect_from_prefix:
+        projection = replace(
+            projection, mergeable=False, isolation_reason="linked_subagent_parent"
+        )
     if not day and not identity(node["metadata"].get("session_id")):
         projection = replace(
             projection, mergeable=False, isolation_reason="unknown_business_date"
@@ -75,6 +88,10 @@ def _record(artifact, dataset, day):
             "dataset": dataset,
             "date": day,
             "trajectory_id": artifact.trajectory_id,
+            "history_length": artifact.history_length,
+            "response_id": artifact.response_id,
+            "previous_response_id": artifact.previous_response_id,
+            "replay_protocol": artifact.replay_protocol,
         },
         projection,
     )
@@ -302,7 +319,19 @@ def _numbered_partition(rows):
                 raise ValueError(
                     "branch numbering changed semantic trajectory identity"
                 )
-            yield "trajectory", BuiltTrajectory(node, artifact.origins)
+            yield (
+                "trajectory",
+                BuiltTrajectory(
+                    node,
+                    artifact.origins,
+                    artifact.parent,
+                    artifact.protect_from_prefix,
+                    artifact.history_length,
+                    artifact.response_id,
+                    artifact.previous_response_id,
+                    artifact.replay_protocol,
+                ),
+            )
     yield "counts", dict(counts)
 
 
@@ -333,7 +362,15 @@ def clean_trajectories(
         for kind, value in rows:
             if kind == "trajectory":
                 value = serialize_trajectory(
-                    value.node, value.origins, max_bytes=max_bytes
+                    value.node,
+                    value.origins,
+                    max_bytes=max_bytes,
+                    parent=value.parent,
+                    protect_from_prefix=value.protect_from_prefix,
+                    history_length=value.history_length,
+                    response_id=value.response_id,
+                    previous_response_id=value.previous_response_id,
+                    replay_protocol=value.replay_protocol,
                 )
             yield kind, value
 
