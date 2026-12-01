@@ -132,7 +132,7 @@ def test_real_spark_bigints_match_serial_trajectory_bytes(
     source_ref, payload = _bigint_capture()
     parsed = parse_payload(source_ref, payload, input_format="tokenplan")
     snapshot = Snapshot.model_validate_json(parsed.snapshot_json)
-    expected = _serial_artifacts([snapshot], tmp_path)
+    expected = _serial_artifacts([snapshot], tmp_path, verify_new_fields=True)
     assert len(expected) == 1
     output = tmp_path / "output"
     invalid = ("user/req_invalid.json", json.dumps([10**400 + 7]).encode())
@@ -160,6 +160,7 @@ def test_real_spark_bigints_match_serial_trajectory_bytes(
     } == {artifact.filename: artifact.payload for artifact in expected}
 
     projected = json.loads((output / expected[0].filename).read_bytes())
+    assert projected["is_post_compaction"] is False
     arguments = projected["messages"][1]["tool_calls"][0]["function"]["arguments"]
     assert arguments["nested"]["values"] == BIG_VALUES
     assert all(type(value) is int for value in arguments["nested"]["values"])

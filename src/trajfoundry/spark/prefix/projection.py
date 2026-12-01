@@ -61,6 +61,13 @@ class Projection:
     changes: tuple[str, ...]
     mergeable: bool
     isolation_reason: str
+    message_positions: tuple[int, ...] = ()
+    reasoning: tuple[tuple[str, str, str], ...] = ()
+    history_length: int | None = None
+    response_id: str = ""
+    previous_response_id: str = ""
+    build_chunk: str = ""
+    verified_at: str = ""
 
 
 DERIVED = {
@@ -137,7 +144,16 @@ def identity(value: Any) -> str:
 
 
 def project(
-    node: dict[str, Any], dataset: str, date: str, policy: Policy
+    node: dict[str, Any],
+    dataset: str,
+    date: str,
+    policy: Policy,
+    *,
+    track_positions: bool = False,
+    history_length: int | None = None,
+    response_id: str = "",
+    previous_response_id: str = "",
+    replay_protocol: str = "",
 ) -> Projection:
     if not isinstance(node, dict) or not isinstance(node.get("messages"), list):
         raise TypeError("Expected a normalized object with a messages array")
@@ -150,13 +166,32 @@ def project(
     scope = [dataset, node.get("model", ""), node.get("harness", ""), user, end_user]
     scope += ["session", session] if session else ["sessionless", date]
     tokens = []
+    positions = []
+    reasoning = []
+    history_tokens = 0
+    verified = "is_post_compaction" in node
+    if verified:
+        scope.extend(("verified_replay", replay_protocol))
+        audit = node.get("normalization_audit") or {}
+        scope.extend(
+            sorted(
+                [issue["code"], issue["detail"]]
+                for issue in audit.get("issues", ())
+                if issue.get("stage") == "aggregation"
+                and issue.get("code")
+                in {
+                    "compaction_segment",
+                    "aggregation_scope",
+                }
+            )
+        )
     changes: set[str] = set()
     roles: Counter[str] = Counter()
     isolation = ""
     bindings: dict[str, tuple[int, str]] = {}
     call_position = 0
     seen_visible_assistant = False
-    for message in node["messages"]:
+    for index, message in enumerate(node["messages"]):
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise TypeError("Expected normalized messages with string content")
         role = message.get("role")
@@ -235,6 +270,12 @@ def project(
                     value["tool_call_id"] = ["call-position", position]
                     changes.add("tool_id_alpha")
         tokens.append(canonical(value))
+        if history_length is not None and index < history_length:
+            history_tokens += 1
+        if verified:
+            reasoning.append(reasoning_fingerprints(message))
+        if track_positions:
+            positions.append(index)
     if not roles["user"] or not roles["assistant"]:
         isolation = "no_user_assistant_exchange"
     limits = policy.legacy_anonymous_limits
@@ -258,7 +299,31 @@ def project(
             "metadata_user_id_masked",
         }:
             isolation = "redacted_identity"
+    build_chunk = ""
+    verified_at = ""
+    if verified and history_length is not None:
+        from ..byte_plan import record_order_key
+
+        build_chunk = identity(md.get("sessionless_chunk_id"))
+        verified_at = record_order_key(md.get("created_at", ""), "", "")[1]
+        # A whole session and each byte chunk already ran the raw replay check.
+        # Publication can bridge separate chunks with recorded chronology.
+        if (
+            session
+            or not (user or end_user)
+            or not build_chunk
+            or not verified_at
+            or history_tokens >= len(tokens)
+        ):
+            isolation = "no_cross_chunk_replay"
     guard = {}
+    if verified:
+        guard = {
+            "instructions": node.get("instructions", ""),
+            "compaction_items": node.get("compaction_items", []),
+            "sub_agent_trajectory": node.get("sub_agent_trajectory", {}),
+            "sub_agent_relay_mounts": node.get("sub_agent_relay_mounts", {}),
+        }
     if policy.extra_information == "preserve_all":
         guard = {
             k: v
@@ -276,7 +341,7 @@ def project(
     assets = {}
     fields = (
         ASSETS
-        if policy.extra_information == "preserve_all"
+        if verified or policy.extra_information == "preserve_all"
         else {"tools"}
         if policy.extra_information == "tools_only"
         else set()
@@ -295,7 +360,26 @@ def project(
         tuple(sorted(changes)),
         not isolation,
         isolation,
+        tuple(positions),
+        tuple(reasoning),
+        history_tokens if history_length is not None else None,
+        response_id,
+        previous_response_id,
+        build_chunk,
+        verified_at,
     )
+
+
+def reasoning_fingerprints(message: dict[str, Any]) -> tuple[str, str, str]:
+    fields = tuple(
+        digest(canonical(value)).hex() if value else ""
+        for value in (
+            message.get("reasoning_content"),
+            message.get("reasoning"),
+            message.get("reasoning_details"),
+        )
+    )
+    return fields
 
 
 def covers(short: Projection, long: Projection) -> bool:
@@ -309,6 +393,28 @@ def covers(short: Projection, long: Projection) -> bool:
     ):
         return False
     if short.tokens != long.tokens[: len(short.tokens)]:
+        return False
+    if long.history_length is not None and (
+        len(short.tokens) > long.history_length
+        or not short.build_chunk
+        or short.build_chunk == long.build_chunk
+        or not short.verified_at < long.verified_at
+        or (
+            long.previous_response_id and short.response_id != long.previous_response_id
+        )
+    ):
+        return False
+    if (
+        short.reasoning
+        and long.reasoning
+        and any(
+            any(
+                before and before != after
+                for before, after in zip(first, later, strict=True)
+            )
+            for first, later in zip(short.reasoning, long.reasoning)
+        )
+    ):
         return False
     return all(
         not (Counter(values) - Counter(long.assets[field]))

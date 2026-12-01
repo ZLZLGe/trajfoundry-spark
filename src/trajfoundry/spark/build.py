@@ -9,7 +9,7 @@ from typing import Any
 
 from ..canonical import trajectory_id
 from ..identity import aggregation_scope, normalize_session_id
-from ..models import AuditIssue, Snapshot, TrajectoryNode
+from ..models import AuditIssue, ParentTrajectoryReference, Snapshot, TrajectoryNode
 from ..pipeline import (
     _accept_local_relay_mount,
     _eligible,
@@ -34,6 +34,12 @@ from ..subagents import plan_subagent_mounts
 class BuiltTrajectory:
     node: TrajectoryNode
     origins: tuple[dict[str, Any], ...]
+    parent: ParentTrajectoryReference | None = None
+    protect_from_prefix: bool = False
+    history_length: int | None = None
+    response_id: str = ""
+    previous_response_id: str = ""
+    replay_protocol: str = ""
 
 
 def _descendants(plan: object, root_index: int) -> set[int]:

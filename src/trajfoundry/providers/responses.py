@@ -343,29 +343,24 @@ def _reasoning_text(item: Mapping[str, Any]) -> str:
 class _AssistantAccumulator:
     def __init__(self) -> None:
         self.contents: list[str] = []
-        self.reasoning_content: list[str] = []
-        self.reasoning: Any | None = None
+        self.reasoning_items: list[tuple[int, dict[str, Any]]] = []
         self.tool_calls: list[ToolCall] = []
         self.has_message_item = False
 
     @property
     def populated(self) -> bool:
-        return bool(
-            self.contents
-            or self.reasoning_content
-            or self.reasoning is not None
-            or self.tool_calls
-            or self.has_message_item
-        )
+        return bool(self.has_message_item or self.reasoning_items or self.tool_calls)
 
     def message(self) -> Message:
+        reasoning = [deepcopy(item) for _, item in self.reasoning_items]
         return Message(
             role="assistant",
             content="\n".join(self.contents),
             reasoning_content="\n".join(
-                chunk for chunk in self.reasoning_content if chunk
+                text for item in reasoning if (text := _reasoning_text(item))
             ),
-            reasoning=deepcopy(self.reasoning),
+            reasoning=reasoning[-1] if reasoning else None,
+            reasoning_details=reasoning if len(reasoning) > 1 else None,
             tool_calls=self.tool_calls or None,
         )
 
@@ -898,6 +893,7 @@ def _normalize_items(
     path: str,
     execution_modes: Mapping[str, frozenset[str]],
     prior_completed_spawn_call_ids: Sequence[str] = (),
+    group_reasoning_items: bool = False,
 ) -> tuple[
     list[Message],
     list[ServerToolCall],
@@ -964,7 +960,20 @@ def _normalize_items(
     def flush_assistant() -> None:
         nonlocal current
         if current.populated:
-            messages.append(current.message())
+            message = current.message()
+            if (
+                group_reasoning_items
+                and current.reasoning_items
+                and not (message.content.strip() or message.tool_calls)
+            ):
+                index, _ = current.reasoning_items[0]
+                _issue(
+                    issues,
+                    "responses_reasoning_without_assistant_action",
+                    f"{path}[{index}]",
+                    "reasoning reached a message boundary without visible text or a client tool call",
+                )
+            messages.append(message)
             current = _AssistantAccumulator()
 
     for index, raw_item in enumerate(raw_items):
@@ -982,8 +991,11 @@ def _normalize_items(
         item_type = item.get("type")
         classification = classifications.get(index)
 
-        if item_type == "compaction":
+        if item_type in ("compaction", "context_compaction", "compaction_summary"):
             flush_assistant()
+            if item_type != "compaction":
+                item["provider_type"] = item_type
+                item["type"] = "compaction"
             compaction_items.append(
                 CompactionRecord(
                     origin=origin,
@@ -1049,15 +1061,14 @@ def _normalize_items(
             continue
 
         if item_type == "reasoning":
-            # The target contract has one raw OpenAI reasoning value per
-            # assistant message. A new item therefore starts a new canonical
-            # assistant segment instead of inventing an array wrapper.
-            if current.populated:
+            # Buffer reasoning until the next assistant action in this segment.
+            if current.populated and (
+                not group_reasoning_items
+                or current.has_message_item
+                or current.tool_calls
+            ):
                 flush_assistant()
-            text = _reasoning_text(item)
-            if text:
-                current.reasoning_content.append(text)
-            current.reasoning = deepcopy(item)
+            current.reasoning_items.append((index, item))
             continue
 
         if classification == "client_call" and isinstance(item_type, str):
@@ -1743,7 +1754,10 @@ def _items_from_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, An
 
 
 def _validate_stream_structure(
-    events: Sequence[Mapping[str, Any]], issues: list[AuditIssue]
+    events: Sequence[Mapping[str, Any]],
+    issues: list[AuditIssue],
+    *,
+    require_order: bool = False,
 ) -> None:
     terminal_indexes = [
         index
@@ -1775,12 +1789,26 @@ def _validate_stream_structure(
     for added_type, done_type, sub_index_field in families:
         added: set[tuple[Any, Any]] = set()
         done: set[tuple[Any, Any]] = set()
+        done_without_start: set[tuple[Any, Any]] = set()
         for event in events:
             event_type = event.get("type")
             if event_type not in {added_type, done_type}:
                 continue
             key = (event.get("output_index"), event.get(sub_index_field))
-            (added if event_type == added_type else done).add(key)
+            if any(index is not None and type(index) is not int for index in key):
+                _issue(
+                    issues,
+                    "invalid_sse_frame",
+                    "response_body",
+                    "SSE item indexes must be integers",
+                )
+                continue
+            if event_type == added_type:
+                added.add(key)
+            else:
+                done.add(key)
+                if require_order and key not in added:
+                    done_without_start.add(key)
         for key in sorted(added - done, key=repr):
             _issue(
                 issues,
@@ -1788,12 +1816,12 @@ def _validate_stream_structure(
                 "response_body",
                 f"{added_type} for {key!r} has no matching {done_type}",
             )
-        for key in sorted(done - added, key=repr):
+        for key in sorted((done - added) | done_without_start, key=repr):
             _issue(
                 issues,
                 "missing_sse_item_start",
                 "response_body",
-                f"{done_type} for {key!r} has no matching {added_type}",
+                f"{done_type} for {key!r} has no preceding {added_type}",
             )
 
 
@@ -1802,6 +1830,7 @@ def _parse_response_body(
     *,
     status_code: int | None,
     issues: list[AuditIssue],
+    strict_delivery: bool = False,
 ) -> tuple[list[dict[str, Any]], str, bool, str]:
     """Return output items, outcome, wire completeness, and response model."""
 
@@ -1829,6 +1858,8 @@ def _parse_response_body(
         response_model = response.get("model")
         model = response_model if isinstance(response_model, str) else ""
         response_status = response.get("status")
+        if not isinstance(response_status, (str, type(None))):
+            response_status = "invalid"
         if (
             status_code is not None
             and not 200 <= status_code < 300
@@ -1858,14 +1889,29 @@ def _parse_response_body(
                 "response output is not an array",
             )
             output = []
+        items = []
+        for index, item in enumerate(output):
+            if isinstance(item, Mapping):
+                items.append(dict(item))
+            elif strict_delivery:
+                _issue(
+                    issues,
+                    "invalid_response_item",
+                    f"response_body.output[{index}]",
+                    "response output item is not an object",
+                )
         new_errors = any(
             issue.severity == Severity.ERROR for issue in issues[response_issue_start:]
         )
         if outcome == "success" and new_errors:
             outcome = "capture_invalid"
         wire_complete = outcome == "success" and not new_errors
+        if strict_delivery:
+            wire_complete = response_status in (None, "completed") and (
+                outcome == "success" or (outcome == "capture_invalid" and bool(items))
+            )
         return (
-            [dict(item) for item in output if isinstance(item, Mapping)],
+            items,
             outcome,
             wire_complete,
             model,
@@ -1886,7 +1932,7 @@ def _parse_response_body(
         return [], outcome, False, ""
 
     events = _extract_events(body, issues)
-    _validate_stream_structure(events, issues)
+    _validate_stream_structure(events, issues, require_order=strict_delivery)
     terminals = [event for event in events if event.get("type") in _TERMINAL_EVENTS]
     if len(terminals) > 1:
         _issue(
@@ -1915,6 +1961,8 @@ def _parse_response_body(
         response_status = (
             response.get("status") if isinstance(response, Mapping) else None
         )
+        if not isinstance(response_status, (str, type(None))):
+            response_status = "invalid"
         if terminal_type in {"response.failed", "error"} or (
             status_code is not None and not 200 <= status_code < 300
         ):
@@ -1928,6 +1976,23 @@ def _parse_response_body(
             outcome = "api_error"
         else:
             outcome = "success"
+        if (
+            strict_delivery
+            and terminal_type == "response.completed"
+            and outcome == "success"
+            and (
+                not isinstance(response, Mapping)
+                or not response
+                or ("status" in response and response_status != "completed")
+                or response.get("error") is not None
+            )
+        ):
+            _issue(
+                issues,
+                "invalid_sse_terminal_response",
+                "response_body",
+                "response.completed requires a completed response object",
+            )
         if outcome == "api_error" and (status_code is None or 200 <= status_code < 300):
             _issue(
                 issues,
@@ -1947,6 +2012,7 @@ def _parse_response_body(
         "unknown_sse_event",
         "multiple_terminal_events",
         "events_after_terminal",
+        "invalid_sse_terminal_response",
     }
     response_issues = issues[response_issue_start:]
     corrupt = any(issue.code in corrupt_codes for issue in response_issues)
@@ -1963,7 +2029,7 @@ def _parse_response_body(
     wire_complete = (
         terminal is not None
         and terminal.get("type") == "response.completed"
-        and response_status not in {"failed", "incomplete", "cancelled"}
+        and response_status not in ("failed", "incomplete", "cancelled")
         and outcome == "success"
         and not corrupt
     )
@@ -2179,6 +2245,7 @@ def parse_responses_capture(
     source_path: str,
     source_sha256: str,
     archive_without_http_status: bool = False,
+    spark_repairs: bool = False,
 ) -> Snapshot:
     """Parse one freerouter ``/v1/responses`` capture.
 
@@ -2215,6 +2282,7 @@ def parse_responses_capture(
         )
 
     request_input = request.get("input", [])
+    strict_delivery = spark_repairs
     status_code_raw = capture.get("status_code")
     status_code = (
         status_code_raw
@@ -2244,6 +2312,7 @@ def parse_responses_capture(
         capture.get("response_body"),
         status_code=status_code,
         issues=issues,
+        strict_delivery=strict_delivery,
     )
     tools, execution_modes = _normalize_tools(request, response_items, issues)
     (
@@ -2258,6 +2327,7 @@ def parse_responses_capture(
         issues=issues,
         path="request_body.input",
         execution_modes=execution_modes,
+        group_reasoning_items=strict_delivery,
     )
     (
         response,
@@ -2272,6 +2342,7 @@ def parse_responses_capture(
         path="response.output",
         execution_modes=execution_modes,
         prior_completed_spawn_call_ids=history_completed_spawn_ids,
+        group_reasoning_items=strict_delivery,
     )
 
     identity, saw_codex_metadata = _identity_metadata(capture, request, issues)

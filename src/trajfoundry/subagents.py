@@ -115,6 +115,7 @@ class SpawnEvidence:
     arguments_json: str
     source_path: str
     spawn_call_name: str = ""
+    source_paths: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple[str, str, str, str]:
@@ -677,11 +678,13 @@ def _extract_spawn_evidence(
     snapshots: Sequence[Snapshot],
     *,
     diagnostic_budget: _DiagnosticBudget | None = None,
+    track_origins: bool = False,
 ) -> tuple[tuple[SpawnEvidence, ...], list[MountDiagnostic]]:
     make_diagnostic = diagnostic_budget.make if diagnostic_budget else MountDiagnostic
     diagnostics: list[MountDiagnostic] = []
     by_key: dict[tuple[str, str, str, str], SpawnEvidence] = {}
     conflicts: set[tuple[str, str, str, str]] = set()
+    source_paths: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
     result_names = _spawn_agent_result_names(snapshots)
     reported_result_conflicts: set[tuple[str, str, str, str]] = set()
 
@@ -777,6 +780,8 @@ def _extract_spawn_evidence(
                 spawn_call_name=call_name,
             )
             existing = by_key.get(event.key)
+            if track_origins:
+                source_paths[event.key].append(snapshot.source_path)
             if existing is None:
                 by_key[event.key] = event
             elif (
@@ -802,7 +807,12 @@ def _extract_spawn_evidence(
         )
     events = tuple(
         sorted(
-            by_key.values(),
+            (
+                replace(event, source_paths=tuple(source_paths[event.key]))
+                if track_origins
+                else event
+                for event in by_key.values()
+            ),
             key=lambda event: (
                 event.session_id,
                 event.parent_thread_id,
@@ -1211,6 +1221,8 @@ def plan_subagent_mounts(
     parent_index_max_bytes: int = 32 * 1024 * 1024,
     diagnostic_target_max_bytes: int | None = None,
     diagnostic_max_bytes: int | None = None,
+    child_context=None,
+    parent_match=None,
 ) -> SubagentMountPlan:
     """Build an auditable mount plan without mutating trajectory nodes.
 
@@ -1234,7 +1246,9 @@ def plan_subagent_mounts(
         tuple(all_snapshots) if all_snapshots is not None else canonical_leaves
     )
     events, diagnostics = _extract_spawn_evidence(
-        evidence_source, diagnostic_budget=diagnostic_budget
+        evidence_source,
+        diagnostic_budget=diagnostic_budget,
+        track_origins=parent_match is not None,
     )
     agent_records_by_thread, _blocked_agent_ids, agent_diagnostics = (
         _agent_message_index(
@@ -1298,6 +1312,15 @@ def plan_subagent_mounts(
                 )
             candidates = candidate_cache[candidate_key] = tuple(found)
             del found
+        if candidates and parent_match is not None:
+            # When split contexts replay a spawn call, only the segment that
+            # contains the original turn should be its parent.
+            verified = tuple(
+                index
+                for index in candidates
+                if parent_match(canonical_leaves[index], event)
+            )
+            candidates = verified
         if not candidates:
             diagnostics.append(
                 make_diagnostic(
@@ -1407,12 +1430,14 @@ def plan_subagent_mounts(
                 )
             )
 
-    # A child thread may have several divergent maximal leaves. The first
-    # version deliberately ignores context-compaction semantics and mounts the
-    # leaf with the most complete messages. Stable leaf order breaks ties; the
-    # other branches remain explicit orphans instead of being discarded.
-    for thread_key, indices in sorted(thread_leaves.items()):
-        child_indices = [index for index in indices if index in subagent_indices]
+    # Select one leaf per child thread and known segment. Additional
+    # divergent leaves remain explicit orphans.
+    child_groups = defaultdict(list)
+    for index in sorted(subagent_indices):
+        leaf = canonical_leaves[index]
+        context = child_context(leaf) if child_context is not None else ()
+        child_groups[(leaf.session_id, leaf.thread_id, context)].append(index)
+    for child_indices in child_groups.values():
         if len(child_indices) > 1:
             selected = min(
                 child_indices,
@@ -1601,8 +1626,13 @@ def plan_subagent_mounts(
         by_spawn[(edge.parent_index, edge.spawn_call_id)].append(edge)
     edges: list[MountEdge] = []
     for (parent_index, call_id), grouped in sorted(by_spawn.items()):
-        if len(grouped) == 1:
-            edges.append(grouped[0])
+        same_child = (
+            child_context is not None
+            and len({canonical_leaves[edge.child_index].thread_id for edge in grouped})
+            == 1
+        )
+        if len(grouped) == 1 or same_child:
+            edges.extend(grouped)
             continue
         related = tuple(sorted(edge.child_index for edge in grouped))
         invalid_children.update(related)

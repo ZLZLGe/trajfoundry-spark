@@ -24,10 +24,11 @@ from ..canonical import trajectory_id
 from ..export import SCHEMA_VERSION, ExportStats, trajectory_filename
 from ..feedback import feedback_fields, is_trajectory_data_file, unix_ms
 from ..json_codec import dumps
-from ..models import QuarantineRecord, TrajectoryNode
+from ..models import ParentTrajectoryReference, QuarantineRecord, TrajectoryNode
 from ..output_contract import project_trajectory
 from ..quality import is_strict_sample, validate_derived_fields
 from ..s3 import S3Location
+from ..tool_names import is_spawn_tool_name
 from .paths import validate_flat_output_name, validate_output_name
 
 InputFormat = Literal["freerouter", "tokenplan", "sxf", "deepinfra", "boyue"]
@@ -69,6 +70,12 @@ class TrajectoryArtifact:
     payload: bytes
     origins: tuple[dict[str, Any], ...] = ()
     representative: str | None = None
+    parent: ParentTrajectoryReference | None = None
+    protect_from_prefix: bool = False
+    history_length: int | None = None
+    response_id: str = ""
+    previous_response_id: str = ""
+    replay_protocol: str = ""
 
     def __post_init__(self) -> None:
         if len(self.trajectory_id) != 64 or any(
@@ -95,6 +102,7 @@ class TrajectoryArtifact:
             payload=self.payload,
             origins=self.origins,
             representative=self.representative,
+            parent=self.parent,
         )
 
 
@@ -103,6 +111,12 @@ def serialize_trajectory(
     origins: Sequence[Mapping[str, Any]] = (),
     *,
     max_bytes: int | None = None,
+    parent: ParentTrajectoryReference | None = None,
+    protect_from_prefix: bool = False,
+    history_length: int | None = None,
+    response_id: str = "",
+    previous_response_id: str = "",
+    replay_protocol: str = "",
 ) -> TrajectoryArtifact:
     """Project and serialize one complete trajectory deterministically.
 
@@ -115,6 +129,14 @@ def serialize_trajectory(
     projected = project_trajectory(node)
     validate_derived_fields(node)
     identifier = trajectory_id(node)
+    if (node.completeness_tag == "linked_subagent_segment") != (parent is not None):
+        raise ValueError(
+            "linked sub-agent segment requires its verified parent reference"
+        )
+    if parent is not None and (
+        parent.trajectory_id == identifier or not protect_from_prefix
+    ):
+        raise ValueError("invalid parent reference for linked sub-agent segment")
     filename = trajectory_filename(node, identifier)
     payload = dumps(projected, sort_keys=True) + b"\n"
     if max_bytes is not None and len(payload) > max_bytes:
@@ -128,6 +150,12 @@ def serialize_trajectory(
         payload,
         copied_origins,
         node.metadata.source_file,
+        parent,
+        protect_from_prefix,
+        history_length,
+        response_id,
+        previous_response_id,
+        replay_protocol,
     )
 
 
@@ -137,6 +165,7 @@ def lineage_record(
     payload: bytes | None = None,
     origins: Sequence[Mapping[str, Any]] = (),
     representative: str | None = None,
+    parent: ParentTrajectoryReference | None = None,
 ) -> dict[str, Any]:
     """Return the canonical lineage JSON object for one trajectory.
 
@@ -153,12 +182,34 @@ def lineage_record(
     if representative is None:
         candidate = copied[0].get("source_ref") if copied else ""
         representative = candidate if isinstance(candidate, str) else ""
-    return {
+    result = {
         "trajectory_id": trajectory_id,
         "representative": representative,
         "origin_count": len(copied),
         "origins": copied,
     }
+    if parent is not None:
+        result["parent"] = parent.model_dump(mode="json")
+    return result
+
+
+def parent_spawn_exists(
+    node: TrajectoryNode, reference: ParentTrajectoryReference
+) -> bool:
+    for key in reference.path:
+        parent = (node.sub_agent_trajectory or {}).get(key)
+        if parent is None:
+            return False
+        node = parent
+    return (
+        sum(
+            call.id == reference.spawn_call_id
+            and is_spawn_tool_name(call.function.name)
+            for message in node.messages
+            for call in message.tool_calls or ()
+        )
+        == 1
+    )
 
 
 def lineage_line(artifact: TrajectoryArtifact) -> bytes:

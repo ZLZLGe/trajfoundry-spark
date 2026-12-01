@@ -101,7 +101,9 @@ def _sse_field(line: str) -> tuple[str, str] | None:
     return name, value
 
 
-def parse_sse_events(text: str, *, allow_done: bool = False) -> list[dict[str, Any]]:
+def parse_sse_events(
+    text: str, *, allow_done: bool = False, require_done: bool = False
+) -> list[dict[str, Any]]:
     """Decode an SSE body into JSON event objects.
 
     SSE data may span multiple ``data:`` lines.  Comment-only keepalives and
@@ -115,9 +117,10 @@ def parse_sse_events(text: str, *, allow_done: bool = False) -> list[dict[str, A
     events: list[dict[str, Any]] = []
     event_name: str | None = None
     data_lines: list[str] = []
+    saw_done = False
 
     def flush() -> None:
-        nonlocal event_name, data_lines
+        nonlocal event_name, data_lines, saw_done
         if not data_lines:
             event_name = None
             data_lines = []
@@ -126,9 +129,12 @@ def parse_sse_events(text: str, *, allow_done: bool = False) -> list[dict[str, A
         data_lines = []
         current_event = event_name
         event_name = None
+        if require_done and saw_done:
+            raise SXFError("data after the Chat Completions end marker")
         if payload.strip() == "[DONE]":
             if not allow_done:
                 raise SXFError("unexpected [DONE] marker in Responses SSE")
+            saw_done = True
             return
         decoded = _json_loads(payload, path="response_body SSE data")
         values: list[Any]
@@ -167,6 +173,8 @@ def parse_sse_events(text: str, *, allow_done: bool = False) -> list[dict[str, A
             data_lines.append(value)
         # id/retry and unknown extension fields are transport metadata.
     flush()
+    if require_done and not saw_done:
+        raise SXFError("Chat Completions SSE stream is missing [DONE]")
     return events
 
 
@@ -241,10 +249,53 @@ def _chat_reasoning_details(fragments: list[Any]) -> list[Any]:
     return [*blocks, *invalid]
 
 
-def _aggregate_chat_chunks(text: str) -> dict[str, Any]:
-    events = parse_sse_events(text, allow_done=True)
-    if not text.rstrip().endswith("[DONE]"):
+def aggregate_chat_event_archive(frames: list[Any]) -> dict[str, Any]:
+    """Reassemble FreeRouter's sequenced archive of Chat Completions frames."""
+    events = []
+    last_seq = None
+    saw_done = False
+    for frame in frames:
+        if not isinstance(frame, Mapping) or type(frame.get("seq")) is not int:
+            raise SXFError("Chat Completions archive requires sequenced frames")
+        seq = frame["seq"]
+        if last_seq is None and seq not in (0, 1):
+            raise SXFError("Chat Completions archive is missing its initial frame")
+        if last_seq is not None and seq != last_seq + 1:
+            raise SXFError("Chat Completions archive frame sequence is not contiguous")
+        last_seq = seq
+        if saw_done:
+            raise SXFError("Chat Completions archive contains frames after [DONE]")
+        data = frame.get("data")
+        if isinstance(data, str):
+            if data.strip() == "[DONE]":
+                saw_done = True
+                continue
+            data = _json_loads(data, path="response_body frame data")
+        if not isinstance(data, Mapping):
+            raise SXFError("Chat Completions archive frame data must be an object")
+        if data.get("choices"):
+            identifier = data.get("id")
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise SXFError("Chat Completions archive chunk has no completion ID")
+        events.append(data)
+    return _aggregate_chat_events(events, strict=True)
+
+
+def _aggregate_chat_chunks(text: str, *, strict: bool = False) -> dict[str, Any]:
+    events = parse_sse_events(text, allow_done=True, require_done=strict)
+    if not strict and not text.rstrip().endswith("[DONE]"):
         raise SXFError("Chat Completions SSE stream is missing [DONE]")
+    return _aggregate_chat_events(events, strict=strict)
+
+
+def _aggregate_chat_events(
+    events: list[Mapping[str, Any]], *, strict: bool
+) -> dict[str, Any]:
+    if strict and any(
+        event.get("error") is not None or event.get("type") == "error"
+        for event in events
+    ):
+        raise SXFError("Chat Completions SSE stream contains an error")
     chunks = [
         event for event in events if event.get("object") == "chat.completion.chunk"
     ]
@@ -253,10 +304,25 @@ def _aggregate_chat_chunks(text: str) -> dict[str, Any]:
 
     first = chunks[0]
     choices: dict[int, dict[str, Any]] = {}
-    for chunk in chunks:
+    completion_id = ""
+    for chunk in events if strict else chunks:
+        identifier = chunk.get("id")
+        if strict and isinstance(identifier, str) and identifier:
+            if completion_id and completion_id != identifier:
+                raise SXFError("Chat Completions SSE mixes completion IDs")
+            completion_id = identifier
         raw_choices = chunk.get("choices", [])
         if not isinstance(raw_choices, list):
             raise SXFError("Chat Completions chunk choices must be an array")
+        if strict:
+            if not raw_choices and isinstance(chunk.get("usage"), Mapping):
+                continue
+            if chunk.get("object") != "chat.completion.chunk":
+                raise SXFError("unexpected Chat Completions stream frame")
+            if any(state["finish_reason"] is not None for state in choices.values()):
+                raise SXFError(
+                    "Chat Completions stream has content after the finish frame"
+                )
         for fallback_index, raw_choice in enumerate(raw_choices):
             if not isinstance(raw_choice, Mapping):
                 raise SXFError("Chat Completions chunk choice must be an object")
@@ -334,6 +400,14 @@ def _aggregate_chat_chunks(text: str) -> dict[str, Any]:
             if finish_reason is not None:
                 state["finish_reason"] = finish_reason
 
+    if strict and (
+        set(choices) != {0}
+        or choices[0]["finish_reason"]
+        not in ("stop", "tool_calls", "length", "content_filter")
+    ):
+        raise SXFError(
+            "Chat Completions stream requires one choice with a valid finish reason"
+        )
     final_choices: list[dict[str, Any]] = []
     for index in sorted(choices):
         state = choices[index]
@@ -365,13 +439,13 @@ def _aggregate_chat_chunks(text: str) -> dict[str, Any]:
         )
 
     result: dict[str, Any] = {
-        "id": first.get("id", ""),
+        "id": completion_id or first.get("id", ""),
         "object": "chat.completion",
         "created": first.get("created", 0),
         "model": first.get("model", ""),
         "choices": final_choices,
     }
-    for chunk in reversed(chunks):
+    for chunk in reversed(events if strict else chunks):
         usage = chunk.get("usage")
         if isinstance(usage, Mapping):
             result["usage"] = dict(usage)
@@ -379,8 +453,10 @@ def _aggregate_chat_chunks(text: str) -> dict[str, Any]:
     return result
 
 
-def normalize_response_body(path: str, body: Any) -> Any:
-    """Convert SXF raw response text to provider-parser input."""
+def normalize_response_body(
+    path: str, body: Any, *, strict_streams: bool = False
+) -> Any:
+    """Convert captured raw response text to provider-parser input."""
 
     if not isinstance(body, str):
         return body
@@ -393,7 +469,7 @@ def normalize_response_body(path: str, body: Any) -> Any:
             return body
     endpoint = path.split("?", 1)[0].rstrip("/")
     if endpoint in {"/v1/chat/completions", "/chat/completions"}:
-        return _aggregate_chat_chunks(body)
+        return _aggregate_chat_chunks(body, strict=strict_streams)
     return parse_sse_events(body)
 
 

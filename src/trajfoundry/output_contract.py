@@ -165,6 +165,7 @@ def _validate_message(value: object, path: str) -> None:
             "tool_calls",
             "tool_call_id",
             "name",
+            "is_error",
         },
     )
     role = _string(message["role"], f"{path}/role")
@@ -177,9 +178,12 @@ def _validate_message(value: object, path: str) -> None:
             message,
             path,
             required={"role", "content", "tool_call_id", "name"},
+            optional={"is_error"},
         )
         _string(message["tool_call_id"], f"{path}/tool_call_id")
         _string(message["name"], f"{path}/name")
+        if "is_error" in message:
+            _boolean(message["is_error"], f"{path}/is_error")
         return
     if role != "assistant":
         _fail(f"{path}/role", "has an unsupported value")
@@ -453,6 +457,7 @@ _NODE_REQUIRED = {
     "normalization_audit",
 }
 _NODE_OPTIONAL = {
+    "is_post_compaction",
     "multimodal_file_mapping",
     "sub_agent_trajectory",
     "sub_agent_relay_mounts",
@@ -460,6 +465,7 @@ _NODE_OPTIONAL = {
     "completeness",
 }
 _COMPLETENESS_TAGS = {
+    "linked_subagent_segment",
     "orphan_sub",
     "complete_main_no_sub",
     "incomplete_main_no_sub",
@@ -472,6 +478,8 @@ _COMPLETENESS_TAGS = {
 
 def _message_completeness(
     messages: list[Any],
+    *,
+    require_visible: bool = False,
 ) -> tuple[bool, bool, bool, list[str]]:
     """Return local completion flags plus spawn call ids."""
 
@@ -520,6 +528,7 @@ def _message_completeness(
         not messages
         or messages[-1]["role"] != "assistant"
         or bool(messages[-1].get("tool_calls"))
+        or (require_visible and not messages[-1]["content"].strip())
     )
     return (
         pairing_clean and not no_final_assistant,
@@ -556,6 +565,8 @@ def _validate_node(
         required = required - {"total_tokens"}
         optional = optional | {"total_tokens"}
     _keys(node, path, required=required, optional=optional)
+    if "is_post_compaction" in node:
+        _boolean(node["is_post_compaction"], f"{path}/is_post_compaction")
     if not top_level and ({"completeness_tag", "completeness"} & node.keys()):
         _fail(path, "nested nodes must omit completeness fields")
 
@@ -755,7 +766,12 @@ def _validate_node(
         trailing_unanswered,
         no_final_assistant,
         spawn_ids,
-    ) = _message_completeness(messages)
+    ) = _message_completeness(messages, require_visible="is_post_compaction" in node)
+    if "is_post_compaction" in node:
+        local_complete &= not any(
+            issue["code"] == "missing_opening_context" and issue["severity"] == "error"
+            for issue in node["normalization_audit"]["issues"]
+        )
     spawn_id_set = set(spawn_ids)
     child_id_set = set(children)
     for call_id, relay_id_value in relay_mounts.items():
@@ -795,12 +811,14 @@ def _validate_node(
             node["completeness"], f"{path}/completeness"
         )
         is_subagent = completeness["is_subagent"]
-        if is_subagent != (tag == "orphan_sub"):
+        if tag == "linked_subagent_segment" and node.get("is_post_compaction") is not True:
+            _fail(f"{path}/is_post_compaction", "linked sub-agent continuation must be a post-compaction segment")
+        if is_subagent != (tag in {"orphan_sub", "linked_subagent_segment"}):
             _fail(
                 f"{path}/completeness/is_subagent",
                 "must agree with completeness_tag",
             )
-        expected_subtree_complete = False if is_subagent else subtree_complete
+        expected_subtree_complete = tag != "orphan_sub" and subtree_complete
         expected_counts = {
             "spawn_calls": len(spawn_ids),
             "mounted_subs": len(children),
@@ -826,7 +844,7 @@ def _validate_node(
                 )
 
         if is_subagent:
-            expected_tag = "orphan_sub"
+            expected_tag = tag
         else:
             has_sub = bool(
                 spawn_ids
@@ -967,6 +985,8 @@ def _project_message(message: Message) -> dict[str, Any]:
     elif message.role == "tool":
         result["tool_call_id"] = message.tool_call_id
         result["name"] = message.name
+        if message.is_error is not None:
+            result["is_error"] = message.is_error
     return result
 
 
@@ -1047,6 +1067,8 @@ def _project_trajectory(
         },
         "normalization_audit": _project_audit(node.normalization_audit),
     }
+    if node.is_post_compaction is not None:
+        result["is_post_compaction"] = node.is_post_compaction
     if node.metadata.end_user_id:
         result["metadata"]["end_user_id"] = node.metadata.end_user_id
     if node.metadata.sessionless_chunk_id:

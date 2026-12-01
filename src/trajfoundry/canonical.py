@@ -150,6 +150,19 @@ def semantic_payload(
         "tool_call_check",
     ):
         payload.pop(key, None)
+    if node.is_post_compaction is not True:
+        payload.pop("is_post_compaction", None)
+    if node.is_post_compaction is not None and node.normalization_audit:
+        for code in ("compaction_segment", "independent_generation", "aggregation_scope"):
+            fingerprints = sorted(
+                {
+                    issue.detail
+                    for issue in node.normalization_audit.issues
+                    if issue.code == code and issue.stage == "aggregation"
+                }
+            )
+            if fingerprints:
+                aggregation_identity[code] = fingerprints
     if provider_evidence:
         payload["provider_evidence"] = provider_evidence
     # Identity is not file provenance. Keeping it in the semantic key prevents

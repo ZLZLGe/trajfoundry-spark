@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -12,7 +13,9 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -148,9 +151,12 @@ class Message(StrictModel):
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None
+    is_error: bool | None = None
 
     @model_validator(mode="after")
     def validate_role_fields(self) -> Message:
+        if self.is_error is not None and self.role != "tool":
+            raise ValueError("only tool results can carry is_error")
         if self.role == "assistant":
             if self.reasoning_content is None:
                 raise ValueError("assistant messages require reasoning_content")
@@ -184,6 +190,14 @@ class Message(StrictModel):
         ):
             raise ValueError(f"{self.role} messages may only contain role and content")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        value = handler(self)
+        # Keep snapshots without an explicit result status the same size.
+        if self.is_error is None:
+            value.pop("is_error", None)
+        return value
 
 
 class ToolDefinition(StrictModel):
@@ -291,8 +305,16 @@ class Completeness(StrictModel):
     no_final_assistant_turn: bool = False
 
 
+class ParentTrajectoryReference(StrictModel):
+    trajectory_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    path: list[str]
+    spawn_call_id: str = Field(min_length=1)
+
+
 class TrajectoryNode(StrictModel):
     messages: list[Message]
+    # Older output rows omit this flag and use the original quality rules.
+    is_post_compaction: bool | None = None
     multimodal_file_mapping: list[MediaMapping] = Field(default_factory=list)
     tools: list[ToolDefinition]
     agent_messages: list[AgentMessageRecord] = Field(default_factory=list)
@@ -322,6 +344,7 @@ class TrajectoryNode(StrictModel):
     completeness_tag: (
         Literal[
             "orphan_sub",
+            "linked_subagent_segment",
             "complete_main_no_sub",
             "incomplete_main_no_sub",
             "complete_main_with_complete_sub",
@@ -333,6 +356,25 @@ class TrajectoryNode(StrictModel):
     ) = None
     completeness: Completeness | None = None
     normalization_audit: NormalizationAudit | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionEvidence:
+    kind: str = ""
+    context_hash: str = ""
+    window: str = ""
+    summary_request: bool = False
+
+
+class CaptureReplayEvidence(StrictModel):
+    response_id: str = ""
+    previous_response_id: str = ""
+    owner: str = ""
+    claude_agent_id: str = ""
+    compaction: CompactionEvidence = Field(default_factory=CompactionEvidence)
+    segment: str = ""
+    unresolved_compaction: bool = False
+    archive_body_sha256: str = ""
 
 
 class Snapshot(StrictModel):
@@ -370,6 +412,15 @@ class Snapshot(StrictModel):
     termination: str = ""
     wire_complete: bool = False
     issues: list[AuditIssue] = Field(default_factory=list)
+
+    replay_evidence: CaptureReplayEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler):
+        value = handler(self)
+        if self.replay_evidence is None:
+            value.pop("replay_evidence", None)
+        return value
 
     @field_validator("session_id", mode="before")
     @classmethod

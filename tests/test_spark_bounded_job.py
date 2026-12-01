@@ -5,7 +5,6 @@ from trajfoundry.identity import aggregation_scope
 from trajfoundry.models import Snapshot
 from trajfoundry.pipeline import _snapshot_record
 from trajfoundry.spark.adapters import parse_payload
-from trajfoundry.spark.build import build_scope
 from trajfoundry.spark.byte_plan import make_chunk_id, record_order_key
 from trajfoundry.spark.component_plan import (
     component_key,
@@ -15,6 +14,7 @@ from trajfoundry.spark.component_plan import (
 from trajfoundry.spark.config import SparkNormalizeConfig
 from trajfoundry.spark.job import run_spark_job
 from trajfoundry.spark.output import ManifestAccumulator
+from trajfoundry.spark.replay import build_verified_scope
 from trajfoundry.validation import validate_output
 
 from .test_spark_adapters import _tokenplan_envelope
@@ -76,9 +76,8 @@ def test_same_missing_user_components_mix_disk_and_memory_with_unsplit_parity(
     local_spark,  # noqa: F811 - imported pytest fixture
     tmp_path,
 ):
-    # Five captures form one prefix component: two intermediate prefixes and
-    # three terminal copies in different threads. Flat thread identity keeps
-    # the copies separate until final canonical dedup merges all five origins.
+    # Five captures form one prefix component: two replayed prefixes and
+    # three independently generated terminal replies with identical text.
     disk_records = [
         _sessionless_record(
             f"shared-user/req_disk_{index}.json",
@@ -130,10 +129,15 @@ def test_same_missing_user_components_mix_disk_and_memory_with_unsplit_parity(
             baseline.add_record(record)
     expected = [
         baseline.add_trajectory(item.node, item.origins)
-        for item in build_scope(snapshots)
+        for item in build_verified_scope(snapshots, day="", in_memory=True)
     ]
-    assert len(expected) == 2
-    assert sorted(len(item.origins) for item in expected) == [1, 5]
+    replayed = {path for path, _ in disk_records[:2]}
+    assert {
+        frozenset(origin["source_ref"] for origin in item.origins) for item in expected
+    } == {
+        frozenset({memory_record[0]}),
+        *(frozenset(replayed | {path}) for path, _ in disk_records[2:]),
+    }
     assert all(
         json.loads(item.payload)["metadata"]["sub_session_id"] == 0 for item in expected
     )
@@ -159,7 +163,7 @@ def test_same_missing_user_components_mix_disk_and_memory_with_unsplit_parity(
     assert result["performance"]["memory_scopes"] == 1
     assert result["input_files"] == 6
     assert result["parse_failures"] == 0
-    assert result["trajectories"] == 2
+    assert result["trajectories"] == len(expected) == 4
     assert result["accepted"] == baseline.stats.accepted
     assert result["quarantined_trajectories"] == baseline.stats.quarantined_trajectories
     assert result["quarantined_records"] == baseline.stats.quarantined_records
@@ -171,7 +175,7 @@ def test_same_missing_user_components_mix_disk_and_memory_with_unsplit_parity(
     } == {item.filename: item.payload for item in expected}
     manifest = json.loads((output / "manifest.json").read_bytes())
     assert manifest["counts"] == baseline.stats.__dict__
-    assert manifest["counts"]["duplicate_trajectories"] == 4
+    assert manifest["counts"]["duplicate_trajectories"] == 6
     assert [
         entry for entry in manifest["files"] if entry["path"] != "lineage.jsonl"
     ] == [description.manifest_entry() for description in baseline.objects]

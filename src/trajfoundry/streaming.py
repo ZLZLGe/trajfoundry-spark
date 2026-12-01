@@ -41,6 +41,8 @@ def message_prefix_token(message: Message) -> bytes:
             "name": message.name,
             "content": message.content,
         }
+        if message.is_error is not None:
+            value["is_error"] = message.is_error
     else:
         value = {"role": message.role, "content": message.content}
     return json.dumps(

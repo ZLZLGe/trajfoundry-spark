@@ -7,7 +7,12 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .sxf import SXFError, normalize_response_body, sanitize_identity_headers
+from .sxf import (
+    SXFError,
+    _looks_like_sse,
+    normalize_response_body,
+    sanitize_identity_headers,
+)
 
 
 class DeepInfraError(ValueError):
@@ -374,7 +379,9 @@ def _header_identity(headers: Mapping[str, Any], field: str) -> str:
     return _identity_value(turn_metadata, field) if turn_metadata is not None else ""
 
 
-def adapt_deepinfra_envelope(value: object) -> dict[str, Any]:
+def adapt_deepinfra_envelope(
+    value: object, *, strict_streams: bool = False
+) -> dict[str, Any]:
     """Validate and project one Deep Infra archive record.
 
     Request metadata remains inside the provider body and is authoritative.
@@ -431,16 +438,27 @@ def adapt_deepinfra_envelope(value: object) -> dict[str, Any]:
     masked_identity_fields.update(_redacted_identity_fields(raw_headers))
     request_headers, header_user_id = _identity_headers(raw_headers)
 
+    if (
+        strict_streams
+        and not transport_or_api_error
+        and request_body.get("stream") is True
+        and endpoint.endswith(("/chat/completions", "/responses"))
+        and not _looks_like_sse(response_text)
+    ):
+        raise _error("incomplete_sse", "$.response.body lacks stream framing")
     try:
         response_body = (
             {}
             if not response_text.strip() and transport_or_api_error
-            else normalize_response_body(path, response_text)
+            else normalize_response_body(
+                path, response_text, strict_streams=strict_streams
+            )
         )
     except SXFError as error:
         if not transport_or_api_error:
             raise _error(
-                _INVALID, "$.response.body is not valid provider SSE"
+                "incomplete_sse" if strict_streams else _INVALID,
+                "$.response.body is not valid provider SSE",
             ) from error
         # Provider adapters retain the transport/API disposition even when an
         # upstream gateway returned a non-JSON error body.

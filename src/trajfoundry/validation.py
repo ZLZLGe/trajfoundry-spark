@@ -20,7 +20,7 @@ from .canonical import trajectory_id
 from .export import trajectory_filename
 from .identity import normalize_session_id
 from .json_codec import loads
-from .models import AuditTag
+from .models import AuditTag, ParentTrajectoryReference
 from .output_contract import (
     OutputContractError,
     parse_quarantine_record,
@@ -31,6 +31,7 @@ from .quality import (
     is_strict_sample,
     validate_derived_fields,
 )
+from .tool_names import is_spawn_tool_name
 
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _SHARD_PATTERN = re.compile(r"^(?:trajectories|records)-[0-9]+\.jsonl$")
@@ -154,6 +155,7 @@ class _LineageRecord(_StrictContract):
     representative: str = Field(min_length=1)
     origin_count: PositiveInt
     origins: list[_LineageOrigin]
+    parent: ParentTrajectoryReference | None = None
 
     @model_validator(mode="after")
     def validate_origin_count(self) -> _LineageRecord:
@@ -238,6 +240,13 @@ class _Observed:
     trajectory_ids: Counter[str] = field(default_factory=Counter)
     lineage_ids: Counter[str] = field(default_factory=Counter)
     covered_sources: set[str] = field(default_factory=set)
+    linked_children: dict[str, str] = field(default_factory=dict)
+    parent_references: dict[str, ParentTrajectoryReference] = field(
+        default_factory=dict
+    )
+    spawn_references: set[tuple[str, str, tuple[str, ...], str]] = field(
+        default_factory=set
+    )
     trajectory_contract_valid: bool = True
     quarantine_contract_valid: bool = True
     records_contract_valid: bool = True
@@ -358,6 +367,31 @@ def _validate_row(
             node, sessionless_window_hours=sessionless_window_hours
         )
         observed.trajectory_ids[identifier] += 1
+        if node.is_post_compaction is not None:
+            session = normalize_session_id(node.metadata.session_id)
+            if node.completeness_tag == "linked_subagent_segment":
+                observed.linked_children[identifier] = session
+            if session:
+                pending = [(node, ())]
+                while pending:
+                    current, path = pending.pop()
+                    calls = Counter(
+                        call.id
+                        for message in current.messages
+                        for call in message.tool_calls or ()
+                        if is_spawn_tool_name(call.function.name)
+                    )
+                    observed.spawn_references.update(
+                        (identifier, session, path, call_id)
+                        for call_id, count in calls.items()
+                        if count == 1
+                    )
+                    pending.extend(
+                        (child, (*path, call_id))
+                        for call_id, child in (
+                            current.sub_agent_trajectory or {}
+                        ).items()
+                    )
         strict = is_strict_sample(node)
         if kind == "trajectory":
             try:
@@ -407,6 +441,8 @@ def _validate_row(
             errors.add(f"{context} violates the lineage contract")
             return
         observed.lineage_ids[lineage.trajectory_id] += 1
+        if lineage.parent is not None:
+            observed.parent_references[lineage.trajectory_id] = lineage.parent
         observed.counts["duplicate_trajectories"] += lineage.origin_count - 1
         observed.covered_sources.update(origin.source_ref for origin in lineage.origins)
 
@@ -519,6 +555,9 @@ def _merge_observed(destination: _Observed, source: _Observed) -> None:
     destination.trajectory_ids.update(source.trajectory_ids)
     destination.lineage_ids.update(source.lineage_ids)
     destination.covered_sources.update(source.covered_sources)
+    destination.linked_children.update(source.linked_children)
+    destination.parent_references.update(source.parent_references)
+    destination.spawn_references.update(source.spawn_references)
     destination.trajectory_contract_valid &= source.trajectory_contract_valid
     destination.quarantine_contract_valid &= source.quarantine_contract_valid
     destination.records_contract_valid &= source.records_contract_valid
@@ -912,6 +951,22 @@ def validate_output_backend(
         errors.add("trajectory IDs must be globally unique")
     if any(count != 1 for count in observed.lineage_ids.values()):
         errors.add("lineage trajectory IDs must be globally unique")
+    if observed.linked_children.keys() != observed.parent_references.keys():
+        errors.add("linked sub-agent rows do not match lineage parent references")
+    if any(
+        parent.trajectory_id == child_id
+        or (
+            parent.trajectory_id,
+            observed.linked_children.get(child_id, ""),
+            tuple(parent.path),
+            parent.spawn_call_id,
+        )
+        not in observed.spawn_references
+        for child_id, parent in observed.parent_references.items()
+    ):
+        errors.add(
+            "a lineage parent reference does not identify a verified spawn on its session"
+        )
     accounted_sources = len(observed.covered_sources) + manifest.counts.skipped_inputs
     if manifest.schema_version == "trajfoundry-v4":
         accounted_sources += manifest.counts.quarantined_records

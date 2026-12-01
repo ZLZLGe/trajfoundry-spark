@@ -6,6 +6,7 @@ import json
 import pickle
 import sqlite3
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,14 +42,17 @@ class PrefixScan:
         self.db.execute("PRAGMA temp_store=FILE")
         self.db.execute(
             "CREATE TABLE records (id INTEGER PRIMARY KEY, ref TEXT, projection INTEGER, parent INTEGER, "
-            "scope BLOB, vector BLOB, size_order INTEGER, name TEXT UNIQUE, eligible INTEGER)"
+            "scope BLOB, vector BLOB, size_order INTEGER, name TEXT UNIQUE, eligible INTEGER, "
+            "response_id TEXT NOT NULL)"
         )
+        self.db.execute("CREATE INDEX records_parent ON records(parent)")
         # Projected transcripts may exceed SQLite's per-BLOB limit. Keep only
         # offsets in the ordered index, with independent compressed frames.
         self.payloads = tempfile.TemporaryFile(dir=path.parent)  # noqa: SIM115 - owned by close()
         self.compressor = zstandard.ZstdCompressor(level=1)
         self.decompressor = zstandard.ZstdDecompressor()
         self.active: dict[int, list[int]] = {}
+        self.encountered: dict[int, Counter[str | None]] = {}
         self.last_vector = b""
         self.last_scope = b""
 
@@ -72,14 +76,20 @@ class PrefixScan:
             with self.compressor.stream_writer(self.payloads, closefd=False) as stream:
                 pickle.dump(record.projection, stream, protocol=5)
         self.db.execute(
-            "INSERT INTO records(ref,projection,scope,vector,size_order,name,eligible) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (json.dumps(record.reference, ensure_ascii=False), offset, *record.key),
+            "INSERT INTO records(ref,projection,scope,vector,size_order,name,eligible,response_id) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                json.dumps(record.reference, ensure_ascii=False),
+                offset,
+                *record.key,
+                record.projection.response_id,
+            ),
         )
 
-    def _match(self, row_id, scope_hash, vector):
+    def _match(self, row_id, scope_hash, vector, response_id):
         if scope_hash != self.last_scope:
             self.active.clear()
+            self.encountered.clear()
         else:
             limit = min(len(self.last_vector), len(vector))
             common = 0
@@ -89,10 +99,15 @@ class PrefixScan:
                 == vector[common : common + 32]
             ):
                 common += 32
-            for length in list(self.active):
-                if length > common:
-                    del self.active[length]
+            for entries in (self.active, self.encountered):
+                for length in list(entries):
+                    if length > common:
+                        del entries[length]
         self.last_scope, self.last_vector = scope_hash, vector
+        witnesses = self.encountered.setdefault(len(vector), Counter())
+        witnesses[None] += 1
+        if response_id:
+            witnesses[response_id] += 1
         if not self.active:
             self.active[len(vector)] = [row_id]
             return
@@ -107,10 +122,23 @@ class PrefixScan:
                 )
                 return
         for length in sorted(self.active):
+            candidates = self.active[length]
+            if (
+                p.history_length is not None
+                and self.encountered[length][p.previous_response_id or None] != 1
+            ):
+                # Removing a witness for an earlier sibling does not resolve
+                # ambiguity for another capture in the same history.
+                continue
             remaining = []
-            for candidate in self.active[length]:
+            for candidate in candidates:
                 previous = self.load(candidate)
-                if covers(previous, p):
+                if covers(previous, p) and not (
+                    p.previous_response_id
+                    and self.db.execute(
+                        "SELECT 1 FROM records WHERE parent=? LIMIT 1", (candidate,)
+                    ).fetchone()
+                ):
                     self.db.execute(
                         "UPDATE records SET parent=? WHERE id=?", (row_id, candidate)
                     )
@@ -125,11 +153,11 @@ class PrefixScan:
     def results(self) -> Iterator[dict]:
         # Isolated records are never candidates or witnesses. The ordering of
         # all eligible records is precisely Record.key from the published scan.
-        for row_id, scope, vector in self.db.execute(
-            "SELECT id,scope,vector FROM records WHERE eligible=1 "
+        for row_id, scope, vector, response_id in self.db.execute(
+            "SELECT id,scope,vector,response_id FROM records WHERE eligible=1 "
             "ORDER BY scope,vector,size_order,name"
         ):
-            self._match(row_id, scope, vector)
+            self._match(row_id, scope, vector, response_id)
         self.db.commit()
         for row_id, ref, parent in self.db.execute(
             "SELECT id,ref,parent FROM records ORDER BY id"

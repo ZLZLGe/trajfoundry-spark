@@ -17,6 +17,7 @@ from typing import Any
 from trajfoundry.identity import normalize_session_id, request_session_id
 from trajfoundry.models import (
     AuditIssue,
+    CompactionRecord,
     FunctionCall,
     Message,
     ServerToolCall,
@@ -245,6 +246,25 @@ class _ParseContext:
     pending_client_results: list[_PendingClientResult] = field(default_factory=list)
     pending_server_results: list[_PendingServerResult] = field(default_factory=list)
     missing_id_counts: dict[str, int] = field(default_factory=dict)
+    preserve_compactions: bool = False
+    preserve_tool_result_status: bool = False
+    compactions: list[CompactionRecord] = field(default_factory=list)
+
+    def tool_result_error(self, block: dict[str, Any]) -> bool | None:
+        value = block.get("is_error")
+        return (
+            value if self.preserve_tool_result_status and type(value) is bool else None
+        )
+
+    def add_compaction(self, block: dict[str, Any], origin: str) -> str:
+        self.compactions.append(
+            CompactionRecord(
+                origin=origin,
+                item_index=len(self.compactions),
+                item=dict(block),
+            )
+        )
+        return _text(block.get("content"))
 
     def missing_id(self, kind: str) -> str:
         index = self.missing_id_counts.get(kind, 0) + 1
@@ -503,6 +523,10 @@ def _assistant_from_blocks(
                     severity=Severity.WARNING,
                 )
             )
+        elif block_type == "compaction" and context.preserve_compactions:
+            summary = context.add_compaction(block, origin)
+            if origin == "history":
+                text_parts.append(summary)
         elif block_type == "tool_use":
             identifier = block.get("id")
             name = block.get("name")
@@ -618,7 +642,9 @@ def _user_messages(
             plain_parts.append(_compact_json(block))
             continue
         block_type = block.get("type")
-        if block_type == "tool_result":
+        if block_type == "compaction" and context.preserve_compactions:
+            plain_parts.append(context.add_compaction(block, "history"))
+        elif block_type == "tool_result":
             flush_plain()
             identifier = block.get("tool_use_id")
             if not isinstance(identifier, str) or not identifier:
@@ -635,6 +661,7 @@ def _user_messages(
                 content=_json_string(block.get("content", "")),
                 tool_call_id=identifier,
                 name="",
+                is_error=context.tool_result_error(block),
             )
             result.append(message)
             context.add_client_result(
@@ -738,6 +765,7 @@ def _parse_history(request: dict[str, Any], context: _ParseContext) -> list[Mess
                 content=_json_string(content),
                 tool_call_id=identifier,
                 name="",
+                is_error=context.tool_result_error(raw_message),
             )
             history.append(message)
             context.add_client_result(
@@ -754,6 +782,30 @@ def _parse_history(request: dict[str, Any], context: _ParseContext) -> list[Mess
                 )
             )
     return history
+
+
+def _ends_with_text_prefill(request: dict[str, Any]) -> bool:
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if (
+        not isinstance(last, dict)
+        or last.get("role") != "assistant"
+        or last.get("tool_calls")
+    ):
+        return False
+    content = last.get("content")
+    return isinstance(content, str) or (
+        isinstance(content, list)
+        and bool(content)
+        and all(
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            for block in content
+        )
+    )
 
 
 def _parse_tools(
@@ -1015,6 +1067,8 @@ class _StreamBlock:
 def _parse_stream_response(
     body: Any,
     context: _ParseContext,
+    *,
+    require_stop_reason: bool = False,
 ) -> tuple[list[Message], str, bool]:
     events, sequence_valid = _normalized_events(body, context.issues)
     blocks: dict[int, _StreamBlock] = {}
@@ -1024,6 +1078,7 @@ def _parse_stream_response(
     saw_stop = False
     saw_error = False
     saw_max_tokens = False
+    stop_reasons: set[str] = set()
     state_valid = sequence_valid
     model = ""
 
@@ -1054,8 +1109,10 @@ def _parse_stream_response(
             saw_start = True
             message = data.get("message", {})
             if isinstance(message, dict):
-                if message.get("stop_reason") == "max_tokens":
-                    saw_max_tokens = True
+                reason = _text(message.get("stop_reason"))
+                if reason.strip():
+                    stop_reasons.add(reason)
+                    saw_max_tokens |= reason == "max_tokens"
                 if message.get("role") != "assistant":
                     context.issues.append(
                         _issue(
@@ -1160,6 +1217,15 @@ def _parse_stream_response(
             delta_type = delta.get("type")
             if delta_type == "text_delta" and isinstance(delta.get("text"), str):
                 current.value["text"] = _text(current.value.get("text")) + delta["text"]
+            elif (
+                context.preserve_compactions
+                and delta_type == "compaction_delta"
+                and current.value.get("type") == "compaction"
+                and isinstance(delta.get("content"), str)
+            ):
+                current.value["content"] = (
+                    _text(current.value.get("content")) + delta["content"]
+                )
             elif delta_type == "thinking_delta" and isinstance(
                 delta.get("thinking"), str
             ):
@@ -1237,10 +1303,16 @@ def _parse_stream_response(
                 )
                 state_valid = False
             delta = data.get("delta")
-            if (
-                isinstance(delta, dict) and delta.get("stop_reason") == "max_tokens"
-            ) or data.get("stop_reason") == "max_tokens":
-                saw_max_tokens = True
+            reasons = [data.get("stop_reason")]
+            if isinstance(delta, dict):
+                reasons.append(delta.get("stop_reason"))
+            for reason in reasons:
+                if isinstance(reason, str):
+                    if reason.strip():
+                        stop_reasons.add(reason)
+                        saw_max_tokens |= reason == "max_tokens"
+                elif require_stop_reason and reason is not None:
+                    stop_reasons.add("")
             continue
         elif event == "message_stop":
             if not saw_start:
@@ -1339,6 +1411,35 @@ def _parse_stream_response(
                 path="response_body",
             )
         )
+    if require_stop_reason and saw_stop and not saw_error:
+        valid_stops = {
+            "end_turn",
+            "stop_sequence",
+            "tool_use",
+            "pause_turn",
+            "refusal",
+            "compaction",
+        }
+        if "model_context_window_exceeded" in stop_reasons:
+            context.issues.append(
+                _issue(
+                    "anthropic_context_window_truncated",
+                    "response reached the context window limit",
+                    path="response_body",
+                )
+            )
+            state_valid = False
+        elif not saw_max_tokens and (
+            len(stop_reasons) != 1 or not stop_reasons <= valid_stops
+        ):
+            context.issues.append(
+                _issue(
+                    "invalid_anthropic_stop_reason",
+                    "stream has no unique valid stop reason",
+                    path="response_body",
+                )
+            )
+            state_valid = False
     wire_complete = saw_start and saw_stop and state_valid and not saw_error
     if saw_error:
         outcome = "api_error"
@@ -1583,6 +1684,7 @@ def parse_anthropic_capture(
     source_sha256: str,
     response_is_normalized_final: bool = False,
     archive_without_http_status: bool = False,
+    spark_repairs: bool = False,
 ) -> Snapshot:
     """Parse one freerouter Anthropic capture.
 
@@ -1709,7 +1811,10 @@ def parse_anthropic_capture(
             issues=issues,
         )
 
-    context = _ParseContext()
+    context = _ParseContext(
+        preserve_compactions=spark_repairs,
+        preserve_tool_result_status=spark_repairs,
+    )
     if request_issue:
         context.issues.append(request_issue)
     if user_id_issue:
@@ -1755,7 +1860,7 @@ def parse_anthropic_capture(
     ):
         before = len(context.issues)
         response, response_model, wire_complete = _parse_stream_response(
-            capture.get("response_body"), context
+            capture.get("response_body"), context, require_stop_reason=spark_repairs
         )
         new_codes = {issue.code for issue in context.issues[before:]}
         if "anthropic_api_error" in new_codes:
@@ -1772,6 +1877,21 @@ def parse_anthropic_capture(
         )
 
     context.resolve_pending_results()
+    if (
+        spark_repairs
+        and not response_is_normalized_final
+        and wire_complete
+        and len(response) == 1
+        and response[0].content
+        and _ends_with_text_prefill(request)
+        and history
+        and history[-1].content.strip()
+    ):
+        # Messages continues the final assistant input in the same turn.
+        prefix = history.pop().content
+        response[0] = response[0].model_copy(
+            update={"content": prefix + response[0].content}
+        )
     if outcome == "success" and _has_error(context.issues):
         outcome = "capture_invalid"
 
@@ -1784,6 +1904,7 @@ def parse_anthropic_capture(
         response=response,
         tools=tools,
         server_tool_calls=context.server_calls,
+        compaction_items=context.compactions,
         wire_complete=wire_complete,
         issues=context.issues,
     )

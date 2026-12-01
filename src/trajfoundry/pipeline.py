@@ -63,7 +63,7 @@ from .tool_names import is_spawn_tool_name
 
 LOGGER = logging.getLogger(__name__)
 
-NORMALIZER_REVISION = "2026-11-24.spark.1"
+NORMALIZER_REVISION = "2026-12-01.spark.1"
 DEFAULT_INPUT = Path("/data/回流轨迹/data_feedback_des")
 DEFAULT_OUTPUT = Path("/data/trajfoundry")
 _INGEST_BATCH_ITEMS = 512
@@ -270,9 +270,12 @@ def parse_capture(
     *,
     source_path: str,
     source_sha256: str,
-    source_name: Literal["freerouter", "tokenplan", "sxf", "deepinfra", "boyue"] = "freerouter",
+    source_name: Literal[
+        "freerouter", "tokenplan", "sxf", "deepinfra", "boyue"
+    ] = "freerouter",
     response_is_normalized_final: bool = False,
     multimodal_file_mapping: Sequence[MediaMapping] | None = None,
+    spark_repairs: bool = False,
 ) -> Snapshot:
     endpoint_value = capture.get("path")
     endpoint = (
@@ -284,9 +287,48 @@ def parse_capture(
         "source_path": source_path,
         "source_sha256": source_sha256,
         "archive_without_http_status": source_name == "boyue",
+        "spark_repairs": spark_repairs,
     }
     if endpoint in {"/v1/responses", "/responses"}:
-        snapshot = parse_responses_capture(capture, **arguments)
+        body = capture.get("response_body")
+        if (
+            spark_repairs
+            and source_name == "deepinfra"
+            and isinstance(body, Mapping)
+            and "choices" in body
+            and capture.get("is_stream") is not True
+        ):
+            reply = parse_chat_capture(
+                {
+                    **capture,
+                    "path": "/v1/chat/completions",
+                    "request_body": {"messages": []},
+                },
+                **arguments,
+            )
+            history = parse_responses_capture(
+                {**capture, "response_body": {"model": reply.model, "output": []}},
+                **arguments,
+            )
+            snapshot = history.model_copy(
+                update={
+                    "response": reply.response,
+                    "wire_complete": history.wire_complete and reply.wire_complete,
+                    "outcome": reply.outcome
+                    if reply.outcome != "success"
+                    else history.outcome,
+                    "issues": [
+                        *history.issues,
+                        *(
+                            i
+                            for i in reply.issues
+                            if i.path.startswith("response_body")
+                        ),
+                    ],
+                }
+            )
+        else:
+            snapshot = parse_responses_capture(capture, **arguments)
     elif endpoint in {"/v1/chat/completions", "/chat/completions"}:
         snapshot = parse_chat_capture(
             capture,
@@ -307,6 +349,26 @@ def parse_capture(
     else:
         raise UnsupportedCaptureError(f"unsupported capture endpoint: {endpoint!r}")
     updates: dict[str, Any] = {}
+    if (
+        spark_repairs
+        and snapshot.wire_complete
+        and snapshot.operation != "count_tokens"
+    ):
+        if not snapshot.response and not any(
+            item.origin == "response" for item in snapshot.compaction_items
+        ):
+            updates.update(outcome="capture_invalid", wire_complete=False)
+            snapshot.issues.append(
+                AuditIssue(
+                    code="missing_provider_reply",
+                    stage="parsing",
+                    path="/response_body",
+                    detail="capture has no reconstructable new assistant reply",
+                )
+            )
+        elif snapshot.outcome == "capture_invalid":
+            # The reply was reconstructed. Preserve structural errors on the trajectory.
+            updates["outcome"] = "success"
     masked_fields = capture.get("_masked_identity_fields")
     if isinstance(masked_fields, (list, tuple, set, frozenset)):
         issues = list(snapshot.issues)
@@ -682,37 +744,101 @@ def _source_file_and_line(source_path: str) -> tuple[str, int]:
     return Path(source_path).name, 0
 
 
-def _response_reasoning(snapshot: Snapshot) -> list[tuple[int, str]]:
-    """Only original replies can supply evidence; replayed histories cannot."""
-    return [
-        (position, message.reasoning_content or "")
-        for position, message in enumerate(
-            snapshot.response, start=len(snapshot.history)
+@dataclass(frozen=True, slots=True)
+class _ResponseReasoning:
+    position: int
+    text: str
+    thinking_blocks: list[dict[str, Any]] | None = None
+    tool_call_ids: tuple[str, ...] = ()
+
+
+_UNUSABLE_REPLAY_IDS = {
+    "",
+    "[redacted]",
+    "***",
+    "masked",
+    "redacted",
+    "unknown",
+    "null",
+    "none",
+}
+
+
+def _replay_tool_call_ids(message: Message) -> tuple[str, ...]:
+    ids = tuple(call.id for call in message.tool_calls or ())
+    if len(set(ids)) != len(ids) or any(
+        value.strip().lower() in _UNUSABLE_REPLAY_IDS
+        or value.strip().startswith(("<", "missing:", "missing-"))
+        for value in ids
+    ):
+        return ()
+    return ids
+
+
+def _response_reasoning(
+    snapshot: Snapshot, *, preserve_thinking_blocks: bool = False
+) -> list[_ResponseReasoning]:
+    """Project reasoning from the original response at each assistant position."""
+    replies = []
+    for position, message in enumerate(snapshot.response, start=len(snapshot.history)):
+        if message.role != "assistant" or not (
+            preserve_thinking_blocks or message.content.strip() or message.tool_calls
+        ):
+            continue
+        call_ids = ()
+        if (
+            preserve_thinking_blocks
+            and snapshot.provider == "anthropic"
+            and message.reasoning_details
+            and not message.reasoning
+        ):
+            call_ids = _replay_tool_call_ids(message)
+        replies.append(
+            _ResponseReasoning(
+                position,
+                message.reasoning_content or "",
+                message.reasoning_details if call_ids else None,
+                call_ids,
+            )
         )
-        if message.role == "assistant"
-        and (message.content.strip() or message.tool_calls)
-    ]
+    return replies
 
 
 class _ReplayReasoning:
-    """Fill missing text only from originals on an already verified exact prefix."""
+    """Restore agreed original reasoning at aligned replay positions."""
 
-    def __init__(self, leaf: Snapshot):
+    def __init__(self, leaf: Snapshot, *, preserve_thinking_blocks: bool = False):
         self.leaf = leaf
+        self.preserve_thinking_blocks = preserve_thinking_blocks
         self.missing = {
             pos
             for pos, message in enumerate(leaf.history)
             if message.role == "assistant"
-            and not (message.reasoning_content or "").strip()
-            # The visible prefix alone cannot authenticate an existing opaque envelope.
-            and not message.reasoning
-            and not message.reasoning_details
-            and (message.content.strip() or message.tool_calls)
+            and (
+                (
+                    preserve_thinking_blocks
+                    and (
+                        not (message.reasoning_content or "").strip()
+                        or (
+                            message.tool_calls
+                            and not message.reasoning
+                            and not message.reasoning_details
+                        )
+                    )
+                )
+                or (
+                    not (message.reasoning_content or "").strip()
+                    and not message.reasoning
+                    and not message.reasoning_details
+                    and (message.content.strip() or message.tool_calls)
+                )
+            )
         }
         self.originals: dict[int, str | None] = {}
+        self.thinking_blocks: dict[int, list[dict[str, Any]] | None] = {}
 
     def observe(
-        self, contributor: Snapshot, replies: Iterable[tuple[int, str]]
+        self, contributor: Snapshot, replies: Iterable[_ResponseReasoning]
     ) -> None:
         # An anonymous bucket can contain unrelated users replaying identical prompts.
         if not (self.leaf.session_id or self.leaf.user_id or self.leaf.end_user_id):
@@ -722,21 +848,39 @@ class _ReplayReasoning:
             self.leaf.end_user_id,
         ):
             return
-        for position, text in replies:
-            if (
-                position in self.missing
-                and self.originals.setdefault(position, text) != text
-            ):
+        for reply in replies:
+            position = reply.position
+            if position not in self.missing:
+                continue
+            if self.originals.setdefault(position, reply.text) != reply.text:
                 # Conflicting originals (including an empty original) veto this turn.
                 self.originals[position] = None
+            if self.preserve_thinking_blocks:
+                blocks = reply.thinking_blocks
+                if blocks and reply.tool_call_ids != tuple(
+                    call.id for call in self.leaf.history[position].tool_calls or ()
+                ):
+                    blocks = None
+                if self.thinking_blocks.setdefault(position, blocks) != blocks:
+                    self.thinking_blocks[position] = None
 
     def messages(self) -> list[Message]:
         messages = [*self.leaf.history, *self.leaf.response]
         for position, text in self.originals.items():
-            if text and text.strip():
-                messages[position] = messages[position].model_copy(
-                    update={"reasoning_content": text}
-                )
+            if text is None:
+                continue
+            message = messages[position]
+            replayed_text = message.reasoning_content or ""
+            if replayed_text.strip() and replayed_text != text:
+                continue
+            update: dict[str, Any] = {}
+            if text.strip() and not replayed_text.strip():
+                update["reasoning_content"] = text
+            if not (message.reasoning or message.reasoning_details):
+                if blocks := self.thinking_blocks.get(position):
+                    update["reasoning_details"] = blocks
+            if update:
+                messages[position] = message.model_copy(update=update)
         return messages
 
 
@@ -886,7 +1030,12 @@ def _mount_issues_by_index(
 
 
 def _eligible(snapshot: Snapshot) -> bool:
-    if snapshot.operation == "count_tokens" or not snapshot.wire_complete:
+    if (
+        snapshot.operation == "count_tokens"
+        or not snapshot.wire_complete
+        or snapshot.replay_evidence is not None
+        and snapshot.replay_evidence.compaction.summary_request
+    ):
         return False
     if snapshot.outcome == "success":
         return True
@@ -1662,6 +1811,17 @@ def _snapshot_record(snapshot: Snapshot) -> QuarantineRecord | None:
             code="non_trajectory_operation",
             stage="pipeline",
             detail="token counting calls are not trajectory turns",
+        )
+    elif (
+        snapshot.replay_evidence is not None
+        and snapshot.replay_evidence.compaction.summary_request
+        and snapshot.wire_complete
+    ):
+        tag = AuditTag.EXCLUDED
+        synthetic = AuditIssue(
+            code="compaction_summary_request",
+            stage="pipeline",
+            detail="summary creation is recorded as compaction evidence",
         )
     else:
         tag = AuditTag.QUARANTINED

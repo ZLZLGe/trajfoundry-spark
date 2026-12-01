@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -707,7 +708,15 @@ def main(argv=None) -> int:
         from validate_cluster import validate_run
 
         stage = "validate_completion"
-        result = validate_run(args, plan)
+        for attempt in range(5):
+            try:
+                result = validate_run(args, plan)
+                break
+            except FileNotFoundError:
+                # Shared NFS directory entries can briefly lag Pod completion.
+                if process.returncode != 0 or attempt == 4:
+                    raise
+                time.sleep(1)
         result["submit_exit_code"] = process.returncode
         result["passed"] = result["passed"] and process.returncode == 0
         result.update(

@@ -693,7 +693,7 @@ def test_real_spark_empty_shards_publish_zero_feedback(local_spark, tmp_path):
     assert manifest["parse_failure_count"] == 0
 
 
-def test_real_spark_user_scopes_and_final_identity_deduplication(local_spark, tmp_path):
+def test_real_spark_preserves_independent_generations_in_each_scope(local_spark, tmp_path):
     records = []
     for index, (session, user, thread) in enumerate(
         [
@@ -719,7 +719,7 @@ def test_real_spark_user_scopes_and_final_identity_deduplication(local_spark, tm
         client_factory=partial(LocalObjectStore, str(tmp_path)),
     )
     assert result["input_files"] == 4
-    assert result["trajectories"] == 3
+    assert result["trajectories"] == 4
     output = tmp_path / "fake" / "out"
     report = validate_output(output)
     assert report.valid, report.errors
@@ -727,5 +727,9 @@ def test_real_spark_user_scopes_and_final_identity_deduplication(local_spark, tm
         json.loads(line)
         for line in (output / "lineage.jsonl").read_bytes().splitlines()
     ]
-    assert sorted(item["origin_count"] for item in lineage) == [1, 1, 2]
+    assert {item["origins"][0]["source_ref"] for item in lineage} == {
+        path for path, _ in records
+    }
+    assert all(item["origin_count"] == 1 for item in lineage)
+    assert len(list(output.glob("duplicate-session_sub_*.jsonl"))) == 2
     assert len(list(output.glob("no_session_id_*.jsonl"))) == 2

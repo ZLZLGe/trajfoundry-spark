@@ -174,6 +174,7 @@ def discover_prefix_shards(
     region_name: str,
     input_credentials_path: str | None = None,
     max_prefix_shards: int = 1_000_000,
+    check_pages: bool = False,
 ) -> Iterator[str]:
     """Discover one-level user prefixes without listing input objects.
 
@@ -197,9 +198,32 @@ def discover_prefix_shards(
         Delimiter="/",
     )
     saw_nested_content = False
+    complete = False
+    next_token = None
+    seen_tokens = set()
     for page in pages:
         if not isinstance(page, dict):
             raise OSError("S3 delimiter listing returned a malformed page")
+        if check_pages:
+            if (
+                complete
+                or page.get("Prefix") != location.prefix
+                or type(page.get("IsTruncated")) is not bool
+                or page.get("ContinuationToken", next_token) != next_token
+            ):
+                raise OSError("invalid or unrelated S3 delimiter listing page")
+            complete = not page["IsTruncated"]
+            next_token = page.get("NextContinuationToken")
+            if not complete:
+                if (
+                    not isinstance(next_token, str)
+                    or not next_token
+                    or next_token in seen_tokens
+                ):
+                    raise OSError(
+                        "truncated S3 delimiter listing without a new continuation"
+                    )
+                seen_tokens.add(next_token)
         # Automatic mode intentionally models the token-plan layout as
         # ``<user>/<session>/req_*.json``.  Do not silently skip a selected
         # object placed directly under the date root; that would produce a
@@ -257,6 +281,8 @@ def discover_prefix_shards(
                 raise RuntimeError(
                     "automatic input prefix discovery exceeded max_prefix_shards"
                 )
+    if check_pages and not complete:
+        raise OSError("S3 delimiter listing did not reach its final page")
     if saw_nested_content:
         raise RuntimeError(
             "S3 delimiter listing returned nested objects without CommonPrefixes; "
