@@ -353,3 +353,130 @@ def test_same_day_drivers_serialize_and_reuse(tmp_path):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(run, range(2))) == ["reused", "written"]
+
+
+_TOKENPLAN_URI = "s3://agent-trajectory/lakehouse/token-plan/"
+_TOKENPLAN_KEY = "lakehouse/token-plan/"
+_V012_KEY = _TOKENPLAN_KEY + "normalized/v012/"
+
+
+def packed_v012_config(work, day):
+    return replace(
+        config(work, day),
+        input_uri=f"{_TOKENPLAN_URI}masked-raw/v002/dt={day}/",
+        output_uri=f"{_TOKENPLAN_URI}normalized/v012/dt={day}/",
+    )
+
+
+def install_packed_v012(client):
+    day = "2026-11-15"
+    source = _TOKENPLAN_URI + "normalized/v011/"
+    manifest = f"dt={day}/manifest.json"
+    former_daily = {
+        "source": source + f"dt={day}/",
+        "format": "trajectory-jsonl-shards-v1",
+        "status": "SUCCEEDED",
+        "target_shard_bytes": TARGET_BYTES,
+        "record_count": 0,
+        "total_bytes": 0,
+        "files": [],
+        "lineage": {"path": "lineage.jsonl", "bytes": 0, "sha256": digest(b"")},
+    }
+    daily_payload = json.dumps(former_daily).encode()
+    root = {
+        **{
+            key: value
+            for key, value in former_daily.items()
+            if key not in {"files", "lineage"}
+        },
+        "source": source,
+        "partitions": [
+            {
+                "date": day,
+                "path": manifest,
+                "sha256": digest(daily_payload),
+                "record_count": 0,
+                "total_bytes": 0,
+                "shard_count": 0,
+            }
+        ],
+    }
+    for key, content in (
+        (manifest, daily_payload),
+        ("manifest.json", json.dumps(root).encode()),
+    ):
+        client.put_object(
+            Key=_V012_KEY + key,
+            Body=content,
+            Metadata={
+                "pack-run": "tokenplan-v012-pack1gb-20261119",
+                "sha256": digest(content),
+            },
+        )
+    return root, day
+
+
+def test_packed_v012_appends_without_rewriting_an_existing_day(tmp_path, monkeypatch):
+    client = MemoryS3()
+    old_root, old_day = install_packed_v012(client)
+    old_manifest_key = f"{_V012_KEY}dt={old_day}/manifest.json"
+    old_manifest = client.objects[old_manifest_key]
+    original_list = client.list_objects_v2
+
+    def list_new_input_only(*, Prefix, **kwargs):
+        assert f"dt={old_day}/" not in Prefix
+        return original_list(Prefix=Prefix, **kwargs)
+
+    monkeypatch.setattr(client, "list_objects_v2", list_new_input_only)
+    with open_day(packed_v012_config(tmp_path, old_day), client.factory, "v2") as pub:
+        assert pub.previous["status"] == "skipped_existing"
+    day = "2026-11-16"
+    cfg = packed_v012_config(tmp_path, day)
+    snapshot = dict(client.objects)
+    with open_day(cfg, client.factory, "v2") as pub:
+        assert pub.previous["status"] == "skipped_empty"
+    assert client.objects == snapshot
+
+    client.put_object(
+        Key=f"{_TOKENPLAN_KEY}masked-raw/v002/dt={day}/u/req_1.json", Body=b"raw"
+    )
+    client.fail = _V012_KEY + "manifest.json"
+    with pytest.raises(OSError, match="injected"):
+        with open_day(cfg, client.factory, "v2") as pub:
+            finish(pub)
+    assert json.loads(client.objects[client.fail][0]) == old_root
+    assert f"{_V012_KEY}dt={day}/manifest.json" in client.objects
+    client.fail = None
+    with open_day(cfg, client.factory, "v2") as pub:
+        result = pub.previous
+        assert result["status"] == "reused"
+    payload, metadata = client.objects[_V012_KEY + "manifest.json"]
+    updated_root = json.loads(payload)
+    assert metadata["sha256"] == digest(payload)
+    assert updated_root["source"] == old_root["source"]
+    assert updated_root["partitions"][0] == old_root["partitions"][0]
+    receipt = updated_root["partitions"][1]
+    assert receipt["date"] == day and receipt["sha256"] == result["manifest_sha256"]
+    assert (
+        json.loads(client.objects[_V012_KEY + receipt["path"]][0])["source"]
+        == cfg.input_uri
+    )
+    assert client.objects[old_manifest_key] == old_manifest
+    published = dict(client.objects)
+    with open_day(cfg, client.factory, "v3") as pub:
+        assert pub.previous["status"] == "skipped_existing"
+    assert client.objects == published
+
+
+def test_packed_v012_rejects_an_indexed_day_with_changed_daily_bytes(tmp_path):
+    client = MemoryS3()
+    _, old_day = install_packed_v012(client)
+    key = f"{_V012_KEY}dt={old_day}/manifest.json"
+    payload, metadata = client.objects[key]
+    changed = payload + b"\n"
+    client.put_object(
+        Key=key, Body=changed, Metadata={**metadata, "sha256": digest(changed)}
+    )
+    with pytest.raises(ValueError, match="unexpected ownership or bytes"):
+        with open_day(packed_v012_config(tmp_path, old_day), client.factory, "v2"):
+            pytest.fail("inconsistent day was accepted")

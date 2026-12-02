@@ -246,9 +246,7 @@ def test_stdout_wrapper_runtime_checks_without_private_log_redirection(
     source = path.read_text()
     assert "TF_CLUSTER_LOG_PATH" not in source and "exec >" not in source
     assert subprocess.run(["bash", "-n", str(path)], check=False).returncode == 0
-    python = source.split('"$TF_CLUSTER_PYTHON" -c \'\n', 1)[1].split(
-        "\n'\n", 1
-    )[0]
+    python = source.split('"$TF_CLUSTER_PYTHON" -c \'\n', 1)[1].split("\n'\n", 1)[0]
     monkeypatch.setattr(platform, "machine", lambda: architecture)
     monkeypatch.setattr(socket, "gethostname", lambda: POD)
     monkeypatch.setattr(os, "geteuid", lambda: UID)
@@ -266,15 +264,16 @@ def test_stdout_wrapper_runtime_checks_without_private_log_redirection(
     assert report["driver_ip"] == "10.112.1.23"
 
 
-def test_sharded_driver_accepts_confirmed_empty_day_without_manifest(
-    invocation, monkeypatch, capsys
+@pytest.mark.parametrize("status", ["skipped_empty", "skipped_existing"])
+def test_sharded_driver_accepts_confirmed_day_skip(
+    invocation, monkeypatch, capsys, status
 ):
     calls = support(
         monkeypatch,
         {
             "output_backend": "s3",
             "output_uri": "s3://output/tokenplan/dt=2026-09-15/",
-            "status": "skipped_empty",
+            "status": status,
             "input_files": 0,
             "trajectories": 0,
         },
@@ -282,4 +281,4 @@ def test_sharded_driver_accepts_confirmed_empty_day_without_manifest(
     assert driver.main(invocation + ["--shard-workspace", "/share/work"]) == 0
     assert calls == ["normalize"]
     report = json.loads(capsys.readouterr().out.partition(" ")[2])
-    assert report["passed"] is True and report["status"] == "skipped_empty"
+    assert report["passed"] is True and report["status"] == status

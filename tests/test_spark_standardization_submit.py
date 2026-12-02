@@ -56,3 +56,28 @@ def test_node_plan_uses_active_source_and_channel_routes(
     assert (task.shuffle_partitions, task.default_parallelism) == (shuffle, reads)
     if channel in {"boyue", "deepinfra"}:
         assert args.arm_python == launcher.PARQUET_PYTHON
+
+
+def test_tokenplan_v012_override_uses_sharded_launcher(config, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "spark"))
+    import submit_standardization as launcher
+
+    monkeypatch.setattr(launcher, "BASE_CONFIG", config)
+    monkeypatch.setattr(launcher, "spark_submit", lambda: "/opt/spark/bin/spark-submit")
+    assert (
+        launcher.main(
+            [
+                "--channel",
+                "tokenplan",
+                "--biz-date",
+                "2026-11-16",
+                "--output-version",
+                "v012",
+            ]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["output_uri"].endswith("/token-plan/normalized/v012/dt=2026-11-16/")
+    assert plan["input_uri"].endswith("/token-plan/masked-raw/v002/dt=2026-11-16/")
+    assert plan["profile"] == "starter" and not plan["execute"]

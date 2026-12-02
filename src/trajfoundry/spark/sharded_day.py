@@ -26,6 +26,11 @@ from .source import (
 )
 from .storage import S3OutputStore
 
+_TOKENPLAN_ROOT = "s3://agent-trajectory/lakehouse/token-plan/"
+_PACKED_V012_ROOT = _TOKENPLAN_ROOT + "normalized/v012/"
+_PACKED_V012_SOURCE = _TOKENPLAN_ROOT + "normalized/v011/"
+_PACKED_V012_RUN = "tokenplan-v012-pack1gb-20261119"
+
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -66,7 +71,7 @@ def _client(config, factory, credentials_path):
     )
 
 
-def _read_manifest(store):
+def _read_manifest(store, *, packed_v012_root=False, published_sha256=None):
     key = store.location.key("manifest.json")
     try:
         obj = store.client.get_object(Bucket=store.location.bucket, Key=key)
@@ -86,10 +91,13 @@ def _read_manifest(store):
         payload = stream.read()
     digest = _digest(payload)
     metadata = obj.get("Metadata", {})
-    if (
-        metadata.get("sha256") != digest
-        or metadata.get("tf-owner") != store.output_owner
-    ):
+    owned = metadata.get("tf-owner") == store.output_owner
+    if packed_v012_root and not metadata.get("tf-owner"):
+        owned = metadata.get("pack-run") == _PACKED_V012_RUN
+    if published_sha256 is not None:
+        # For a registered day, the verified root pins the exact published bytes.
+        owned = digest == published_sha256
+    if metadata.get("sha256") != digest or not owned:
         raise ValueError("existing manifest has unexpected ownership or bytes")
     if obj.get("ContentLength") != len(payload):
         raise ValueError("existing manifest length differs")
@@ -199,11 +207,16 @@ def _indexed_partitions(root, source_uri):
 
 class ShardedDay:
     def __init__(
-        self, config, day, root, source_root, output_client, owner, workspace, factory
+        self, config, day, root, source_root, output_client, workspace, factory
     ):
-        self.config, self.day, self.source_root = config, day, source_root
+        self.config, self.day = config, day
         self.workspace, self.factory = workspace, factory
-        self.store = S3OutputStore(config.output_uri, output_client, output_owner=owner)
+        self.packed_v012 = (
+            config.input_format == "tokenplan"
+            and root.uri == _PACKED_V012_ROOT
+            and source_root.uri == _TOKENPLAN_ROOT + "masked-raw/v002/"
+        )
+        self.index_source = _PACKED_V012_SOURCE if self.packed_v012 else source_root.uri
         self.root = S3OutputStore(
             root.uri,
             output_client,
@@ -212,23 +225,67 @@ class ShardedDay:
         )
         self.previous = None
 
+    def _read_root(self):
+        root = _read_manifest(self.root, packed_v012_root=self.packed_v012)
+        if self.packed_v012 and root is None:
+            raise ValueError("TokenPlan v012 requires its existing root manifest")
+        return root
+
+    def _receipt(self, daily, digest):
+        return {
+            "date": self.day,
+            "path": f"dt={self.day}/manifest.json",
+            "sha256": digest,
+            "record_count": daily["record_count"],
+            "total_bytes": daily["total_bytes"],
+            "shard_count": len(daily["files"]),
+        }
+
+    def skip_registered_v012(self):
+        if not self.packed_v012:
+            return False
+        indexed = _indexed_partitions(self._read_root(), self.index_source)
+        registered = indexed.get(self.day)
+        if registered is None:
+            return False
+        store = S3OutputStore(self.config.output_uri, self.root.client)
+        prior = _read_manifest(store, published_sha256=registered["sha256"])
+        if prior is None:
+            raise ValueError("dataset references a missing daily manifest")
+        daily, digest = prior
+        sources = {
+            f"{self.index_source}dt={self.day}/",
+            self.config.input_uri,
+        }
+        if (
+            self._receipt(daily, digest) != registered
+            or daily.get("source") not in sources
+            or daily.get("format") != FORMAT
+            or daily.get("status") != "SUCCEEDED"
+            or daily.get("target_shard_bytes") != TARGET_BYTES
+        ):
+            raise ValueError("registered TokenPlan v012 day has inconsistent metadata")
+        self.previous = self._skip_result("skipped_existing")
+        return True
+
+    def _skip_result(self, status):
+        return {
+            "status": status,
+            "output_uri": self.config.output_uri,
+            "output_backend": "s3",
+            "input_files": 0,
+            "trajectories": 0,
+        }
+
     def register(self, daily, digest):
         # Date locks protect payloads. The dataset-wide lock serializes only the
         # read/merge/write of the root, including recovery after a Driver crash.
         with shared_lock(
             self.workspace / (self.root.output_owner + ".lock"), blocking=True
         ):
-            indexed = _indexed_partitions(
-                _read_manifest(self.root), self.source_root.uri
-            )
-            entry = {
-                "date": self.day,
-                "path": f"dt={self.day}/manifest.json",
-                "sha256": digest,
-                "record_count": daily["record_count"],
-                "total_bytes": daily["total_bytes"],
-                "shard_count": len(daily["files"]),
-            }
+            previous = self._read_root()
+            indexed = _indexed_partitions(previous, self.index_source)
+            entry = self._receipt(daily, digest)
             if self.day in indexed:
                 if indexed[self.day] != entry:
                     raise ValueError("root already references different daily data")
@@ -236,22 +293,44 @@ class ShardedDay:
             indexed[self.day] = entry
             parts = [indexed[d] for d in sorted(indexed)]
             root = _common(
-                self.source_root.uri,
+                self.index_source,
                 sum(p["record_count"] for p in parts),
                 sum(p["total_bytes"] for p in parts),
             )
             root["partitions"] = parts
-            desc = self.root.put_bytes(
-                "manifest.json",
-                dumps(root, sort_keys=True) + b"\n",
-                content_type="application/json",
-            )
+            if self.packed_v012:
+                # Keep the historical pack source on the root. Each daily
+                # manifest records the source for that date.
+                payload = dumps(previous[0] | root, sort_keys=True) + b"\n"
+                desc = SparkObjectDescription(
+                    "manifest.json", _digest(payload), len(payload)
+                )
+                self.root.client.put_object(
+                    Bucket=self.root.location.bucket,
+                    Key=self.root.location.key(desc.path),
+                    Body=payload,
+                    ContentType="application/json",
+                    Metadata={
+                        "sha256": desc.sha256,
+                        "pack-run": _PACKED_V012_RUN,
+                        "tf-owner": self.root.output_owner,
+                    },
+                )
+            else:
+                desc = self.root.put_bytes(
+                    "manifest.json",
+                    dumps(root, sort_keys=True) + b"\n",
+                    content_type="application/json",
+                )
             self.root.verify(desc)
 
-    def prepare(self, inventory, config_hash):
+    def prepare(self, inventory, config_hash, owner):
+        self.store = S3OutputStore(
+            self.config.output_uri, self.root.client, output_owner=owner
+        )
         prior = _read_manifest(self.store)
         # A missing public date must never be silently replaced under an existing index.
-        indexed = _indexed_partitions(_read_manifest(self.root), self.source_root.uri)
+        indexed = _indexed_partitions(self._read_root(), self.index_source)
         if prior is None and self.day in indexed:
             raise ValueError("dataset references a missing daily manifest")
         self.fingerprint = inventory_fingerprint(inventory)
@@ -293,13 +372,7 @@ class ShardedDay:
                     "incomplete daily output belongs to a different attempt"
                 )
         if not inventory[1]:
-            self.previous = {
-                "status": "skipped_empty",
-                "output_uri": self.config.output_uri,
-                "output_backend": "s3",
-                "input_files": 0,
-                "trajectories": 0,
-            }
+            self.previous = self._skip_result("skipped_empty")
 
     def result(self, daily, digest):
         counts = daily["counts"]
@@ -412,6 +485,13 @@ def open_day(config, factory, config_hash):
         stack.enter_context(
             shared_lock(workspace / (day_lock + ".lock"), blocking=True)
         )
+        output = stack.enter_context(
+            closing(_client(config, factory, config.output_credentials_path))
+        )
+        pub = ShardedDay(config, day, root, source_root, output, workspace, factory)
+        if pub.skip_registered_v012():
+            yield pub
+            return
         client = stack.enter_context(
             closing(_client(config, factory, config.input_credentials_path))
         )
@@ -429,13 +509,7 @@ def open_day(config, factory, config_hash):
         ):
             raise ValueError("input inventory differs from the requested fingerprint")
         owner = _digest(dumps([day_lock, config_hash, fingerprint]))
-        output = stack.enter_context(
-            closing(_client(config, factory, config.output_credentials_path))
-        )
-        pub = ShardedDay(
-            config, day, root, source_root, output, owner, workspace, factory
-        )
-        pub.prepare(value, config_hash)
+        pub.prepare(value, config_hash, owner)
         if pub.previous is None:
             pub.work = Path(
                 stack.enter_context(
